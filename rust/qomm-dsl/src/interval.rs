@@ -32,38 +32,69 @@ impl Interval {
         self.lo == 0 && self.hi == 1
     }
 
+    /// Panics if the mathematical result is outside i128.
     pub fn plus(self, other: Self) -> Self {
-        Interval {
-            lo: self.lo + other.lo,
-            hi: self.hi + other.hi,
-        }
+        self.checked_plus(other)
+            .expect("interval result is outside i128")
     }
 
+    pub fn checked_plus(self, other: Self) -> Result<Self, RuleError> {
+        let overflow = || RuleError(format!("interval overflow: {self} + {other}"));
+        Ok(Self {
+            lo: self.lo.checked_add(other.lo).ok_or_else(overflow)?,
+            hi: self.hi.checked_add(other.hi).ok_or_else(overflow)?,
+        })
+    }
+
+    /// Panics if the mathematical result is outside i128.
     pub fn minus(self, other: Self) -> Self {
-        Interval {
-            lo: self.lo - other.hi,
-            hi: self.hi - other.lo,
-        }
+        self.checked_minus(other)
+            .expect("interval result is outside i128")
     }
 
+    pub fn checked_minus(self, other: Self) -> Result<Self, RuleError> {
+        let overflow = || RuleError(format!("interval overflow: {self} - {other}"));
+        Ok(Self {
+            lo: self.lo.checked_sub(other.hi).ok_or_else(overflow)?,
+            hi: self.hi.checked_sub(other.lo).ok_or_else(overflow)?,
+        })
+    }
+
+    /// Panics if the mathematical result is outside i128.
     pub fn times(self, other: Self) -> Self {
+        self.checked_times(other)
+            .expect("interval result is outside i128")
+    }
+
+    pub fn checked_times(self, other: Self) -> Result<Self, RuleError> {
+        let product = |a: i128, b: i128| {
+            a.checked_mul(b)
+                .ok_or_else(|| RuleError(format!("interval overflow: {self} * {other}")))
+        };
         let corners = [
-            self.lo * other.lo,
-            self.lo * other.hi,
-            self.hi * other.lo,
-            self.hi * other.hi,
+            product(self.lo, other.lo)?,
+            product(self.lo, other.hi)?,
+            product(self.hi, other.lo)?,
+            product(self.hi, other.hi)?,
         ];
-        Interval {
+        Ok(Self {
             lo: *corners.iter().min().unwrap(),
             hi: *corners.iter().max().unwrap(),
-        }
+        })
     }
 
+    /// Panics if the mathematical result is outside i128.
     pub fn negated(self) -> Self {
-        Interval {
-            lo: -self.hi,
-            hi: -self.lo,
-        }
+        self.checked_negated()
+            .expect("interval result is outside i128")
+    }
+
+    pub fn checked_negated(self) -> Result<Self, RuleError> {
+        let overflow = || RuleError(format!("interval overflow: -{self}"));
+        Ok(Self {
+            lo: self.hi.checked_neg().ok_or_else(overflow)?,
+            hi: self.lo.checked_neg().ok_or_else(overflow)?,
+        })
     }
 
     pub fn union(self, other: Self) -> Self {

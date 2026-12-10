@@ -152,6 +152,17 @@ pub fn evaluate(
     rule: &Rule,
     bindings: &BTreeMap<String, i128>,
 ) -> Result<BTreeMap<String, i128>, RuleError> {
+    for (name, declaration) in &rule.declarations {
+        let value = bindings
+            .get(name)
+            .ok_or_else(|| RuleError(format!("missing {name}")))?;
+        if !(declaration.interval.lo..=declaration.interval.hi).contains(value) {
+            return Err(RuleError(format!(
+                "{name} is outside {}",
+                declaration.interval
+            )));
+        }
+    }
     rule.outputs
         .iter()
         .map(|(name, tree)| Ok((name.clone(), eval(tree, bindings)?)))

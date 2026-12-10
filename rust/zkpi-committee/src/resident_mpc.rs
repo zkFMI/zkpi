@@ -1294,7 +1294,7 @@ fn read_private_secret(path: &Path) -> Result<Vec<u8>, String> {
     Ok(value)
 }
 
-fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     reader
         .by_ref()
@@ -1302,7 +1302,7 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, String> 
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
     if bytes.len() > limit {
-        return Err("stock MP-SPDZ output exceeded its one-megabyte bound".into());
+        return Err("MPC process output exceeded the configured bound".into());
     }
     Ok(bytes)
 }

@@ -299,7 +299,7 @@ impl<'a> Analyser<'a> {
             Expr::Name(name) => self.name(name),
             Expr::Neg(inner) => {
                 let (interval, degree) = self.visit(inner)?;
-                Ok((interval.negated(), degree))
+                Ok((interval.checked_negated()?, degree))
             }
             Expr::Add(a, b) => self.additive(a, b, true),
             Expr::Sub(a, b) => self.additive(a, b, false),
@@ -331,7 +331,14 @@ impl<'a> Analyser<'a> {
     /// Addition and subtraction are free: no proof, and no round in the circuit.
     fn additive(&mut self, a: &Expr, b: &Expr, adding: bool) -> Result<(Interval, u32), RuleError> {
         let ((ia, da), (ib, db)) = (self.visit(a)?, self.visit(b)?);
-        Ok((if adding { ia.plus(ib) } else { ia.minus(ib) }, da.max(db)))
+        Ok((
+            if adding {
+                ia.checked_plus(ib)
+            } else {
+                ia.checked_minus(ib)
+            }?,
+            da.max(db),
+        ))
     }
 
     /// A secret times a secret is the one construct that costs a proof.
@@ -348,7 +355,7 @@ impl<'a> Analyser<'a> {
         if degree == 2 {
             self.note("product", format!("{} * {}", a.render(), b.render()), 0);
         }
-        Ok((ia.times(ib), degree))
+        Ok((ia.checked_times(ib)?, degree))
     }
 
     /// A total comparison costs a bit, a product and a range proof. Equality is
@@ -364,6 +371,7 @@ impl<'a> Analyser<'a> {
         let ((ia, _), (ib, _)) = (self.visit(a)?, self.visit(b)?);
         self.note("bit", format!("result of {}", node.render()), 0);
         if matches!(op, Cmp::Eq | Cmp::Ne) {
+            ia.checked_minus(ib)?;
             self.note(
                 "product",
                 format!("{}: the bit sends the difference to zero", node.render()),
@@ -379,10 +387,10 @@ impl<'a> Analyser<'a> {
             );
         } else {
             let difference = if matches!(op, Cmp::Gt | Cmp::Ge) {
-                ia.minus(ib)
+                ia.checked_minus(ib)
             } else {
-                ib.minus(ia)
-            };
+                ib.checked_minus(ia)
+            }?;
             self.note(
                 "product",
                 format!("{}: the bit against the difference", node.render()),
@@ -391,7 +399,7 @@ impl<'a> Analyser<'a> {
             self.note(
                 "range",
                 node.render(),
-                difference.minus(Interval::point(1)).width_bits() + 1,
+                difference.checked_minus(Interval::point(1))?.width_bits() + 1,
             );
         }
         Ok((Interval::new(0, 1)?, 0))
@@ -429,7 +437,7 @@ impl<'a> Analyser<'a> {
                 self.note(
                     "range",
                     format!("{name} comparison"),
-                    a.minus(b).width_bits(),
+                    a.checked_minus(b)?.width_bits(),
                 );
                 self.note("product", format!("{name} selection"), 0);
                 let merged = if name == "min" {
@@ -458,12 +466,12 @@ impl<'a> Analyser<'a> {
                 self.note(
                     "range",
                     "clamp lower bound".into(),
-                    value.minus(lo).width_bits(),
+                    value.checked_minus(lo)?.width_bits(),
                 );
                 self.note(
                     "range",
                     "clamp upper bound".into(),
-                    hi.minus(value).width_bits(),
+                    hi.checked_minus(value)?.width_bits(),
                 );
                 self.note("product", "clamp selection".into(), 0);
                 Ok((Interval::new(lo.lo, hi.hi)?, degree))
@@ -479,7 +487,7 @@ impl<'a> Analyser<'a> {
                     ));
                 }
                 self.note("product", "signed selection".into(), 0);
-                Ok((Interval::new(-magnitude.hi, magnitude.hi)?, degree))
+                Ok((magnitude.union(magnitude.checked_negated()?), degree))
             }
             _ => Err(RuleError(format!("unknown intrinsic {name}"))),
         }
@@ -515,7 +523,7 @@ pub fn check(mut rule: Rule) -> Result<Rule, RuleError> {
             target: d.name.clone(),
             detail: format!("{} in {}", d.name, d.interval),
             bits: {
-                let span = (d.interval.hi - d.interval.lo).unsigned_abs();
+                let span = d.interval.hi.abs_diff(d.interval.lo);
                 (128 - span.leading_zeros()).max(1)
             },
         })

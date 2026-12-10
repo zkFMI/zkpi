@@ -144,3 +144,29 @@ fn clamp_bounds_must_be_constants_so_the_width_stays_static() {
     assert_eq!(rule.intervals["out"].lo, 5 + 1);
     assert_eq!(rule.intervals["out"].hi, 50 + 10);
 }
+
+#[test]
+fn rejects_unrepresentable_rule_intervals_and_out_of_range_bindings() {
+    let max = i128::MAX;
+    let min = i128::MIN;
+    for (lo, hi, expression) in [
+        (0, max, "x + 1"),
+        (min, 0, "x - 1"),
+        (0, max, "x * 2"),
+        (min, 0, "-x"),
+        (min, 0, "min(x,1)"),
+    ] {
+        let source = format!("param x[{lo},{hi}]\nout = {expression}\n");
+        assert!(compile_rule(&source, "boundary")
+            .unwrap_err()
+            .0
+            .contains("overflow"));
+    }
+    let rule = compile_rule("input side[0,1] x[-5,2]\nout = signed(side,x)\n", "signed").unwrap();
+    assert_eq!(rule.output_interval().lo, -5);
+    assert_eq!(rule.output_interval().hi, 5);
+    let mut bindings = BTreeMap::from([("side".to_owned(), 0), ("x".to_owned(), -5)]);
+    assert_eq!(emit::evaluate(&rule, &bindings).unwrap()["out"], 5);
+    bindings.insert("x".into(), 3);
+    assert!(emit::evaluate(&rule, &bindings).is_err());
+}

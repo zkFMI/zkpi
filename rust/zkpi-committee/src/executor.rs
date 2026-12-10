@@ -1,6 +1,6 @@
 //! Allow-listed circuit execution for a resident MPC node.
 
-use crate::resident_mpc::ResidentExecutionReceipt;
+use crate::resident_mpc::{read_bounded, ResidentExecutionReceipt};
 use qomm_dsl::registry::CircuitRegistry;
 use qomm_mpc::program::{build_program, ProgramConfig};
 use serde::Deserialize;
@@ -552,46 +552,68 @@ impl ProgramRegistry {
             .collect::<Vec<_>>();
         let started = Instant::now();
         self.execution_count.fetch_add(1, Ordering::AcqRel);
+        let input = sealed.map(SealedExecution::encode).transpose()?;
         let mut child =
             command_from_verified_handle(&executable, &argv, &program.cwd, sealed.is_some())
                 .spawn()
                 .map_err(|error| format!("approved computation failed to start: {error}"))?;
-        if let Some(sealed) = sealed {
-            let input = sealed.encode()?;
+        // Read both pipes while sending the sealed input. A child may emit
+        // diagnostics before it finishes reading stdin.
+        let (errors, io_error) = std::sync::mpsc::channel();
+        let read_output = |stream, errors: std::sync::mpsc::Sender<String>| {
+            thread::spawn(move || {
+                let result = read_bounded(stream, 1 << 20);
+                if let Err(message) = &result {
+                    let _ = errors.send(message.clone());
+                }
+                result
+            })
+        };
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("approved computation stdout was not captured")?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or("approved computation stderr was not captured")?;
+        let stdout_reader = read_output(Box::new(stdout) as Box<dyn Read + Send>, errors.clone());
+        let stderr_reader = read_output(Box::new(stderr) as Box<dyn Read + Send>, errors.clone());
+        let input_writer = if let Some(input) = input {
             let mut stdin = child
                 .stdin
                 .take()
-                .ok_or_else(|| "approved computation stdin was not captured".to_string())?;
-            stdin.write_all(&input).map_err(|error| error.to_string())?;
-        }
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "approved computation stdout was not captured".to_string())?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "approved computation stderr was not captured".to_string())?;
-        let stdout_reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let stderr_reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
+                .ok_or("approved computation stdin was not captured")?;
+            Some(thread::spawn(move || {
+                let result = stdin.write_all(&input).map_err(|error| error.to_string());
+                if let Err(message) = &result {
+                    let _ = errors.send(message.clone());
+                }
+                result
+            }))
+        } else {
+            None
+        };
         let timeout = Duration::from_secs_f64(program.timeout_seconds);
         loop {
+            if let Ok(error) = io_error.try_recv() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
             if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
                 let _ = child.wait();
+                if let Some(writer) = input_writer {
+                    writer
+                        .join()
+                        .map_err(|_| "approved computation stdin writer panicked")??;
+                }
                 let stdout = stdout_reader
                     .join()
-                    .map_err(|_| "approved computation stdout reader panicked".to_string())?
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|_| "approved computation stdout reader panicked")??;
                 let stderr = stderr_reader
                     .join()
-                    .map_err(|_| "approved computation stderr reader panicked".to_string())?
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|_| "approved computation stderr reader panicked")??;
                 if !status.success() {
                     // The approved child can see sealed inputs, so its raw output must
                     // never cross the node boundary on failure.  Still return enough
@@ -701,6 +723,32 @@ pub fn circuit_shape_digest(shape: &[u64]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_process_rejects_output_above_the_resident_bound() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("emit.sh");
+        let source = b"#!/bin/sh\nhead -c 1048577 /dev/zero >&2\n";
+        fs::write(&executable, source).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let shape = "01".repeat(32);
+        let registry = ProgramRegistry::new(
+            0,
+            vec![RegisteredProgram {
+                shape_digest: shape.clone(),
+                argv: vec![executable.display().to_string()],
+                cwd: directory.path().to_owned(),
+                executable_sha256: hex::encode(Sha256::digest(source)),
+                runtime: None,
+                timeout_seconds: 5.0,
+            }],
+        )
+        .unwrap();
+        let failure = registry
+            .execute(&json!({"shape_digest": shape, "slot": 0}))
+            .unwrap_err();
+        assert_eq!(failure, "MPC process output exceeded the configured bound");
+    }
 
     #[test]
     fn verified_handle_survives_path_replacement_before_spawn() {
