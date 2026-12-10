@@ -859,21 +859,34 @@ pub fn propose_optimistic_quote<T: ProofPartyRpc>(
     )?;
     let raw = public_wire(&value, "optimistic quote authorization")?;
     let quote = crate::quote_authorization::decode_quote_authorization(&raw)?;
-    if !matches!(&quote, crate::quote_authorization::QuoteAuthorization::Optimistic(q)
+    accept_optimistic_quote(parties, request.job_id, admission, &quote)?;
+    Ok((quote, prepared))
+}
+
+/// Rebind an existing signed proposal to each node's prepared MPC inputs. This
+/// also upgrades checkpoints written before the assurance mode was persisted.
+pub fn accept_optimistic_quote<T: ProofPartyRpc>(
+    parties: &mut [T],
+    job_id: [u8; 32],
+    admission: &crate::optimistic::NodeExecutionAdmission,
+    quote: &crate::quote_authorization::QuoteAuthorization,
+) -> Result<(), String> {
+    if !matches!(quote, crate::quote_authorization::QuoteAuthorization::Optimistic(q)
         if q.proposal.context == admission.execution.context && q.policy == admission.policy)
     {
         return Err("optimistic quote signer returned another admitted execution".into());
     }
     let expected = hex::encode(quote.verify()?);
+    let raw = crate::quote_authorization::encode_quote_authorization(quote)?;
     for party in parties.iter_mut() {
         let accepted = party.call("optimistic_quote_accept", json!({
-            "job_id":hex::encode(request.job_id), "admission":admission, "authorization":BASE64.encode(&raw),
+            "job_id":hex::encode(job_id), "admission":admission, "authorization":BASE64.encode(&raw),
         }))?;
         if accepted.get("quote_digest").and_then(Value::as_str) != Some(expected.as_str()) {
             return Err("proof node did not accept the same optimistic quote".into());
         }
     }
-    Ok((quote, prepared))
+    Ok(())
 }
 
 fn cross_zkpi(job_id: [u8; 32], message: ZkpiMessage) -> Result<ZkpiMessage, String> {

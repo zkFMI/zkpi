@@ -421,6 +421,9 @@ struct DurableQuoteRecovery {
     persistence_run: isize,
     persistence_run_digest: String,
     expected_quote_digest: String,
+    /// Set only after the node authenticates the admission, output and signed proposal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    optimistic_accepted: bool,
     quote_bind_digest: String,
     quote_evaluation_digest: String,
     /// Burned before any round-one commitment is returned.
@@ -1322,6 +1325,7 @@ impl ProofParty {
                 persistence_run: recovery.persistence_run,
                 persistence_run_digest: hex::encode(persistence_run_digest),
                 expected_quote_digest: hex::encode(expected_quote_digest),
+                optimistic_accepted: recovery.optimistic_accepted,
                 quote_bind_digest: hex::encode(quote_bind_digest),
                 quote_evaluation_digest: hex::encode(quote_evaluation_digest),
                 used_round_ids: used.into_iter().map(hex::encode).collect(),
@@ -3797,7 +3801,7 @@ impl ProofParty {
                         quote_evaluations: None,
                         persistence_run,
                         quote_verified: !self.config.complete_quote_proof,
-                        optimistic_quote: None,
+                        optimistic_quote: recovery.as_ref().filter(|record| record.optimistic_accepted).map(|_| expected_quote_digest),
                         zkpi: Some(zkpi),
                         zkpi_bound: None,
                         zkpi_statements: None,
@@ -4027,6 +4031,7 @@ impl ProofParty {
                         persistence_run,
                         persistence_run_digest,
                         expected_quote_digest,
+                        optimistic_accepted: false,
                         quote_bind_digest: hex::encode(bind_digest),
                         quote_evaluation_digest,
                         used_round_ids: Vec::new(),
@@ -4173,7 +4178,7 @@ impl ProofParty {
                     _ => return Err("optimistic quote differs from this node's admitted MPC statement".into()),
                 }
                 let job = self.job_mut(&job_id)?;
-                if job.quote_verified || job.optimistic_quote.is_some_and(|old| old != digest) {
+                if (job.quote_verified && job.optimistic_quote != Some(digest)) || job.optimistic_quote.is_some_and(|old| old != digest) {
                     return Err("quote job already has another assurance result".into());
                 }
                 job.expected_quote_digest = digest;
@@ -4181,6 +4186,7 @@ impl ProofParty {
                 let checkpoint = self.quote_recovery.get_mut(&job_id)
                     .ok_or_else(|| "optimistic quote has no durable proof recovery checkpoint".to_string())?;
                 checkpoint.expected_quote_digest = hex::encode(digest);
+                checkpoint.optimistic_accepted = true;
                 self.persist()?;
                 Ok(json!({"quote_digest":hex::encode(digest),"assurance":"optimistic"}))
             }
@@ -5198,6 +5204,7 @@ mod quote_recovery_checkpoint_tests {
             persistence_run: 2,
             persistence_run_digest: hex::encode([0x55; 32]),
             expected_quote_digest: hex::encode([0x22; 32]),
+            optimistic_accepted: true,
             quote_bind_digest: hex::encode([0x33; 32]),
             quote_evaluation_digest: hex::encode([0x44; 32]),
             used_round_ids: vec![hex::encode(round)],
@@ -5211,6 +5218,7 @@ mod quote_recovery_checkpoint_tests {
         assert_eq!(checkpoint.persistence_run, 2);
         assert_eq!(checkpoint.persistence_run_digest, hex::encode([0x55; 32]));
         assert_eq!(checkpoint.expected_quote_digest, hex::encode([0x22; 32]));
+        assert!(checkpoint.optimistic_accepted);
         assert_eq!(checkpoint.quote_bind_digest, hex::encode([0x33; 32]));
         assert_eq!(checkpoint.quote_evaluation_digest, hex::encode([0x44; 32]));
         assert_eq!(checkpoint.used_round_ids, vec![hex::encode(round)]);
