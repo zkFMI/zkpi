@@ -55,7 +55,7 @@ use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use merlin::Transcript;
 use qomm_mpc::program::{PRODUCT_ZKPI_AMOUNT_BITS, PRODUCT_ZKPI_PRICE_BITS};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use zkfmi_zk::pedersen::Pedersen;
@@ -718,10 +718,12 @@ pub fn prove_prepared_quote<T: ProofPartyRpc>(
     let mut round_wires = Vec::with_capacity(SIGNING_QUORUM.len());
     let mut seals = Vec::with_capacity(SIGNING_QUORUM.len());
     let mut rounds = Vec::with_capacity(SIGNING_QUORUM.len());
+    let mut round_id = [0_u8; 32];
+    OsRng.fill_bytes(&mut round_id);
     for party in SIGNING_QUORUM {
         let value = parties[party - 1].call(
             "quote_round1",
-            json!({"job_id": hex::encode(request.job_id)}),
+            json!({"job_id": hex::encode(request.job_id), "round_id": hex::encode(round_id)}),
         )?;
         let seal_wire = public_wire(
             value
@@ -779,6 +781,7 @@ pub fn prove_prepared_quote<T: ProofPartyRpc>(
             "quote_round2",
             json!({
                 "job_id": hex::encode(request.job_id),
+                "round_id": hex::encode(round_id),
                 "challenge": BASE64.encode(&challenge_wire),
             }),
         )?;

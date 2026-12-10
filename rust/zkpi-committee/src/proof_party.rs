@@ -21,7 +21,8 @@ use merlin::Transcript;
 use qomm_audit::distributed_dp::DpMechanism;
 use qomm_audit::publication::{NodePublicationEvidence, PublicationStatement};
 use qomm_mpc::persistence::{
-    read_local_dvp_handoff, read_local_dvp_handoff_from_quote, read_local_quote_proof_handoff,
+    quote_proof_values_per_run, read as read_mpspdz, read_local_dvp_handoff,
+    read_local_dvp_handoff_from_quote, read_local_quote_proof_handoff,
     read_local_zkpi_handoff_from_dvp, read_local_zkpi_handoff_from_quote,
 };
 use rand_core::{OsRng, RngCore};
@@ -56,7 +57,7 @@ use zkpi_proofs::threshold_gadgets::coefficient_commitments_from_evaluations;
 use zkpi_proofs::threshold_quote::{
     assemble_quote_from_rounds, quote_relation_statements_from_evaluations,
     quote_statement_from_evaluations, QuoteNodeContribution, QuoteNodeStatement,
-    QuoteRelationStatements, QuoteRound1Secrets,
+    QuoteNodeEvaluations, QuoteRelationStatements, QuoteRound1Secrets,
 };
 use zkpi_proofs::threshold_range::verify_threshold_range;
 
@@ -400,6 +401,9 @@ struct DurableProofState {
     publication_consumed: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     optimistic_proposals: BTreeMap<String, crate::optimistic::Proposal>,
+    /// Recovery binding for a complete quote prepared from sealed node-local MPC input.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    quote_recovery: BTreeMap<String, DurableQuoteRecovery>,
     /// Reserved before proof evaluations leave the node. An interrupted proof
     /// must use a new identifier rather than replaying the same transcript.
     proof_reserved: Vec<String>,
@@ -409,6 +413,18 @@ struct DurableProofState {
     /// Required in v3. Ordered non-payment operations must retain their action
     /// binding independently of DvP proofs and across a restart.
     application_controls: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct DurableQuoteRecovery {
+    persistence_digest: String,
+    persistence_run: isize,
+    persistence_run_digest: String,
+    expected_quote_digest: String,
+    quote_bind_digest: String,
+    quote_evaluation_digest: String,
+    /// Burned before any round-one commitment is returned.
+    used_round_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -711,6 +727,7 @@ impl ProofStateStore {
 struct ProofJob {
     expected_quote_digest: [u8; 32],
     persistence_digest: [u8; 32],
+    persistence_run_digest: [u8; 32],
     authorized_payment_digest: Option<[u8; 64]>,
     authorized_taker_handle: Option<RistrettoPoint>,
     maker_is_payer: Option<bool>,
@@ -724,6 +741,9 @@ struct ProofJob {
     winning_policy_digest: Option<[u8; 32]>,
     quote_context: Option<Vec<u8>>,
     quote_round1: Option<QuoteRound1Secrets>,
+    quote_round_attempt: Option<[u8; 32]>,
+    quote_evaluations: Option<QuoteNodeEvaluations>,
+    persistence_run: isize,
     quote_verified: bool,
     optimistic_quote: Option<[u8; 32]>,
     zkpi: Option<MpcZkpiNode>,
@@ -934,6 +954,8 @@ pub struct ProofParty {
     frost_authorized: BTreeMap<[u8; 32], [u8; 32]>,
     publication_consumed: BTreeSet<[u8; 32]>,
     optimistic_proposals: BTreeMap<String, crate::optimistic::Proposal>,
+    quote_recovery: BTreeMap<[u8; 32], DurableQuoteRecovery>,
+    recovered_quote_jobs: BTreeSet<[u8; 32]>,
     state_store: ProofStateStore,
     state_generation: u64,
     state_healthy: bool,
@@ -992,6 +1014,7 @@ impl ProofParty {
                 frost_authorized: BTreeMap::new(),
                 publication_consumed: Vec::new(),
                 optimistic_proposals: BTreeMap::new(),
+                quote_recovery: BTreeMap::new(),
                 proof_reserved: Vec::new(),
                 proof_completed: Vec::new(),
                 completed_evidence: BTreeMap::new(),
@@ -1279,6 +1302,31 @@ impl ProofParty {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
+        let quote_recovery = state.quote_recovery.iter().map(|(job, recovery)| {
+            let job = Self::hex32(Some(&Value::String(job.clone())), "stored quote recovery job")?;
+            let persistence_digest = Self::hex32(Some(&Value::String(recovery.persistence_digest.clone())), "stored quote recovery persistence digest")?;
+            let persistence_run_digest = Self::hex32(Some(&Value::String(recovery.persistence_run_digest.clone())), "stored quote recovery run digest")?;
+            if recovery.persistence_run < 0 {
+                return Err("stored quote recovery run index is invalid".into());
+            }
+            let expected_quote_digest = Self::hex32(Some(&Value::String(recovery.expected_quote_digest.clone())), "stored quote recovery quote digest")?;
+            let quote_bind_digest = Self::hex32(Some(&Value::String(recovery.quote_bind_digest.clone())), "stored quote recovery statement digest")?;
+            let quote_evaluation_digest = Self::hex32(Some(&Value::String(recovery.quote_evaluation_digest.clone())), "stored quote recovery evaluation digest")?;
+            let mut used = BTreeSet::new();
+            for round_id in &recovery.used_round_ids {
+                let round_id = Self::hex32(Some(&Value::String(round_id.clone())), "stored quote round identifier")?;
+                if !used.insert(round_id) { return Err("stored quote round identifiers are duplicated".into()); }
+            }
+            Ok((job, DurableQuoteRecovery {
+                persistence_digest: hex::encode(persistence_digest),
+                persistence_run: recovery.persistence_run,
+                persistence_run_digest: hex::encode(persistence_run_digest),
+                expected_quote_digest: hex::encode(expected_quote_digest),
+                quote_bind_digest: hex::encode(quote_bind_digest),
+                quote_evaluation_digest: hex::encode(quote_evaluation_digest),
+                used_round_ids: used.into_iter().map(hex::encode).collect(),
+            }))
+        }).collect::<Result<BTreeMap<_, _>, String>>()?;
         let application_controls = state
             .application_controls
             .iter()
@@ -1384,6 +1432,8 @@ impl ProofParty {
                 "stored publication completions",
             )?,
             optimistic_proposals: state.optimistic_proposals.clone(),
+            quote_recovery,
+            recovered_quote_jobs: BTreeSet::new(),
             state_store,
             state_generation: state.generation,
             state_healthy: true,
@@ -1660,6 +1710,7 @@ impl ProofParty {
                 .collect(),
             publication_consumed: encode_set(&self.publication_consumed),
             optimistic_proposals: self.optimistic_proposals.clone(),
+            quote_recovery: self.quote_recovery.iter().map(|(job, recovery)| (hex::encode(job), recovery.clone())).collect(),
             proof_reserved: encode_set(&self.reserved),
             proof_completed: encode_set(&self.completed),
             completed_evidence: self
@@ -1719,6 +1770,46 @@ impl ProofParty {
             .map_err(|_| "job_id must be a 32-byte hexadecimal digest".to_string())?
             .try_into()
             .map_err(|_| "job_id must be a 32-byte hexadecimal digest".to_string())
+    }
+
+    fn quote_bind_digest(params: &Value) -> Result<[u8; 32], String> {
+        let bytes = serde_json::to_vec(params).map_err(|_| "quote statement inputs cannot be encoded".to_string())?;
+        Ok(Sha256::new().chain_update(b"zkFMI:quote-recovery:statement:v1").chain_update(bytes).finalize().into())
+    }
+
+    fn quote_evaluation_digest(job_id: [u8; 32], evaluations: &QuoteNodeEvaluations) -> Result<[u8; 32], String> {
+        let wire = encode_quote(&QuoteEnvelope {
+            job_id,
+            message: QuoteMessage::Evaluations(evaluations.clone()),
+        })?;
+        Ok(Sha256::new().chain_update(b"zkFMI:quote-recovery:local-evaluations:v1").chain_update(wire).finalize().into())
+    }
+
+    fn persistence_run_digest(path: &Path, config: &ProofPartyConfig, run: isize) -> Result<[u8; 32], String> {
+        if run < 0 { return Err("quote persistence run index is invalid".into()); }
+        let file = read_mpspdz(path, config.node as usize).map_err(|error| error.to_string())?;
+        let stride = quote_proof_values_per_run(
+            config.n_mm, config.amount_bits, config.price_bits, config.remainder_bits,
+            config.quote_eligibility_bits, config.quote_span_bits,
+        ).map_err(|error| error.to_string())?;
+        if !file.shares.len().is_multiple_of(stride) {
+            return Err("party persistence does not contain complete quote runs".into());
+        }
+        let start = usize::try_from(run).map_err(|_| "quote run index is invalid")?
+            .checked_mul(stride).ok_or("quote run offset overflow")?;
+        let end = start.checked_add(stride).ok_or("quote run offset overflow")?;
+        if end > file.shares.len() { return Err("sealed quote run disappeared from party persistence".into()); }
+        let mut digest = Sha256::new()
+            .chain_update(b"zkFMI:quote-recovery:party-run:v1")
+            .chain_update(config.node.to_be_bytes())
+            .chain_update((run as u64).to_be_bytes())
+            .chain_update((file.element_bytes as u64).to_be_bytes())
+            .chain_update([u8::from(file.montgomery)])
+            .chain_update(file.prime.to_bytes_be());
+        for share in &file.shares[start..end] {
+            digest.update(share.to_bytes_le(file.element_bytes).map_err(|error| error.to_string())?);
+        }
+        Ok(digest.finalize().into())
     }
 
     fn job_mut(&mut self, id: &[u8; 32]) -> Result<&mut ProofJob, String> {
@@ -3533,10 +3624,12 @@ impl ProofParty {
                 if expected_quote_digest == [0_u8; 32] {
                     return Err("proof job quote digest cannot be zero".into());
                 }
-                if self.completed.contains(&job_id)
-                    || self.reserved.contains(&job_id)
-                    || self.jobs.contains_key(&job_id)
-                {
+                if self.completed.contains(&job_id) || self.jobs.contains_key(&job_id) {
+                    return Err("proof job identifier was already used on this node".into());
+                }
+                let recovery = self.quote_recovery.get(&job_id).cloned();
+                let is_recovery = self.reserved.contains(&job_id) && recovery.is_some();
+                if self.reserved.contains(&job_id) && !is_recovery {
                     return Err("proof job identifier was already used on this node".into());
                 }
                 if self.jobs.len() >= MAX_JOBS {
@@ -3552,7 +3645,48 @@ impl ProofParty {
                 if persistence.len() > 64 << 20 {
                     return Err("node-local persistence exceeds its proof bound".into());
                 }
-                let persistence_digest: [u8; 32] = Sha256::digest(&persistence).into();
+                let current_persistence_digest: [u8; 32] = Sha256::digest(&persistence).into();
+                let (quote_handoff, persistence_run) = if self.config.complete_quote_proof {
+                    let selected = recovery.as_ref().map_or(-1, |value| value.persistence_run);
+                    let handoff = read_local_quote_proof_handoff(
+                        &path,
+                        self.config.node as usize,
+                        self.config.n_mm,
+                        self.config.amount_bits,
+                        self.config.price_bits,
+                        self.config.remainder_bits,
+                        self.config.quote_eligibility_bits,
+                        self.config.quote_span_bits,
+                        selected,
+                    ).map_err(|error| error.to_string())?;
+                    let run = if selected >= 0 {
+                        selected
+                    } else {
+                        isize::try_from(handoff.runs_in_file.checked_sub(1)
+                            .ok_or_else(|| "node-local quote persistence has no complete run".to_string())?)
+                            .map_err(|_| "node-local quote run index exceeds isize".to_string())?
+                    };
+                    (Some(handoff), run)
+                } else {
+                    (None, -1)
+                };
+                let persistence_run_digest = if self.config.complete_quote_proof {
+                    Self::persistence_run_digest(&path, &self.config, persistence_run)?
+                } else {
+                    [0; 32]
+                };
+                if let Some(recovery) = recovery.as_ref() {
+                    if recovery.expected_quote_digest != hex::encode(expected_quote_digest)
+                        || recovery.persistence_run != persistence_run
+                        || recovery.persistence_run_digest != hex::encode(persistence_run_digest)
+                    {
+                        return Err("quote recovery does not match the sealed party-local MPC run and original quote".into());
+                    }
+                }
+                let persistence_digest = recovery.as_ref()
+                    .map(|value| Self::hex32(Some(&Value::String(value.persistence_digest.clone())), "stored quote recovery persistence digest"))
+                    .transpose()?
+                    .unwrap_or(current_persistence_digest);
                 let (zkpi, dvp) = if self.config.complete_quote_proof {
                     (
                         read_local_zkpi_handoff_from_quote(
@@ -3564,7 +3698,7 @@ impl ProofParty {
                             self.config.remainder_bits,
                             self.config.quote_eligibility_bits,
                             self.config.quote_span_bits,
-                            -1,
+                            persistence_run,
                         ),
                         read_local_dvp_handoff_from_quote(
                             &path,
@@ -3575,7 +3709,7 @@ impl ProofParty {
                             self.config.remainder_bits,
                             self.config.quote_eligibility_bits,
                             self.config.quote_span_bits,
-                            -1,
+                            persistence_run,
                         ),
                     )
                 } else {
@@ -3587,7 +3721,7 @@ impl ProofParty {
                             self.config.amount_bits,
                             self.config.price_bits,
                             self.config.remainder_bits,
-                            -1,
+                            persistence_run,
                         ),
                         read_local_dvp_handoff(
                             &path,
@@ -3596,28 +3730,11 @@ impl ProofParty {
                             self.config.amount_bits,
                             self.config.price_bits,
                             self.config.remainder_bits,
-                            -1,
+                            persistence_run,
                         ),
                     )
                 };
-                let quote = if self.config.complete_quote_proof {
-                    Some(
-                        read_local_quote_proof_handoff(
-                            &path,
-                            self.config.node as usize,
-                            self.config.n_mm,
-                            self.config.amount_bits,
-                            self.config.price_bits,
-                            self.config.remainder_bits,
-                            self.config.quote_eligibility_bits,
-                            self.config.quote_span_bits,
-                            -1,
-                        )
-                        .map_err(|error| error.to_string())?,
-                    )
-                } else {
-                    None
-                };
+                let quote = quote_handoff;
                 let zkpi = zkpi.map_err(|error| error.to_string())?;
                 let dvp = dvp.map_err(|error| error.to_string())?;
                 let maker_handle_share = field_scalar(&zkpi.maker_handle_share)?;
@@ -3650,6 +3767,7 @@ impl ProofParty {
                     ProofJob {
                         expected_quote_digest,
                         persistence_digest,
+                        persistence_run_digest,
                         authorized_payment_digest: None,
                         authorized_taker_handle: None,
                         maker_is_payer: None,
@@ -3663,6 +3781,9 @@ impl ProofParty {
                         winning_policy_digest: None,
                         quote_context: None,
                         quote_round1: None,
+                        quote_round_attempt: None,
+                        quote_evaluations: None,
+                        persistence_run,
                         quote_verified: !self.config.complete_quote_proof,
                         optimistic_quote: None,
                         zkpi: Some(zkpi),
@@ -3691,8 +3812,73 @@ impl ProofParty {
                     },
                 );
                 self.reserved.insert(job_id);
+                if is_recovery { self.recovered_quote_jobs.insert(job_id); }
                 self.persist()?;
                 Ok(json!({"party": self.config.node as usize + 1}))
+            }
+            "resume_quote" => {
+                if !self.state_healthy {
+                    return Err("proof-party durable state is unavailable; node is fail-closed".into());
+                }
+                let job_id = Self::job_id(params)?;
+                let requested_quote_digest = Self::hex32(params.get("quote_digest"), "quote_digest")?;
+                let checkpoint = self.quote_recovery.get(&job_id)
+                    .ok_or_else(|| "quote recovery checkpoint is absent".to_string())?;
+                if checkpoint.expected_quote_digest != hex::encode(requested_quote_digest)
+                    || !self.reserved.contains(&job_id)
+                    || self.completed.contains(&job_id)
+                {
+                    return Err("quote resume does not match a pending authenticated proof job".into());
+                }
+                let relative = params.get("persistence")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "persistence must be a relative path".to_string())?;
+                let path = self.safe_persistence(relative)?;
+                let run_digest = Self::persistence_run_digest(&path, &self.config, checkpoint.persistence_run)?;
+                if checkpoint.persistence_run_digest != hex::encode(run_digest) {
+                    return Err("quote resume party-local persistence run changed".into());
+                }
+                if let Some(job) = self.jobs.get(&job_id) {
+                    let local_evaluation_digest = job.quote_evaluations.as_ref()
+                        .map(|evaluations| Self::quote_evaluation_digest(job_id, evaluations))
+                        .transpose()?;
+                    if job.expected_quote_digest != requested_quote_digest
+                        || job.persistence_run != checkpoint.persistence_run
+                        || job.persistence_run_digest != run_digest
+                        || job.quote_bound.is_none()
+                        || job.quote_relations.is_none()
+                        || job.quote_statement.is_none()
+                        || job.quote_public.is_none()
+                        || job.quote_context.is_none()
+                        || local_evaluation_digest.is_some_and(|digest| hex::encode(digest) != checkpoint.quote_evaluation_digest)
+                    {
+                        return Err("active quote job differs from its durable recovery checkpoint".into());
+                    }
+                    return Ok(json!({"ready":true,"reloaded":false,"party":self.config.node as usize + 1}));
+                }
+                self.dispatch("load", params)?;
+                Ok(json!({"ready":true,"reloaded":true,"party":self.config.node as usize + 1}))
+            }
+            "load_or_resume_quote" => {
+                if self.reserved.contains(&Self::job_id(params)?) {
+                    if !self.quote_recovery.contains_key(&Self::job_id(params)?) {
+                        return Err("used proof job has no authenticated quote recovery checkpoint".into());
+                    }
+                    self.dispatch("resume_quote", params)
+                } else {
+                    if self.quote_recovery.contains_key(&Self::job_id(params)?)
+                        || self.completed.contains(&Self::job_id(params)?)
+                    {
+                        return Err("proof job state is inconsistent and cannot be reloaded".into());
+                    }
+                    let loaded = self.dispatch("load", params)?;
+                    Ok(json!({
+                        "ready":true,
+                        "reloaded":true,
+                        "party":loaded.get("party").and_then(Value::as_u64)
+                            .ok_or_else(|| "proof-party load omitted its identity".to_string())?,
+                    }))
+                }
             }
             "maker_handle_evaluation" => {
                 let job_id = Self::job_id(params)?;
@@ -3714,17 +3900,32 @@ impl ProofParty {
                 )
                 .map_err(str::to_string)?;
                 let job = self.job_mut(&job_id)?;
-                let node = job
-                    .quote
-                    .as_ref()
-                    .ok_or_else(|| "complete quote evaluation phase is closed".to_string())?;
+                let evaluations = if let Some(evaluations) = job.quote_evaluations.as_ref() {
+                    evaluations.clone()
+                } else {
+                    let node = job.quote.as_ref()
+                        .ok_or_else(|| "complete quote evaluation phase is closed".to_string())?;
+                    let evaluations = node.inner().evaluations(&circuit.key);
+                    job.quote_evaluations = Some(evaluations.clone());
+                    evaluations
+                };
+                if self.recovered_quote_jobs.contains(&job_id) {
+                    let digest = hex::encode(Self::quote_evaluation_digest(job_id, &evaluations)?);
+                    if self.quote_recovery.get(&job_id)
+                        .is_none_or(|checkpoint| checkpoint.quote_evaluation_digest != digest)
+                    {
+                        self.state_healthy = false;
+                        return Err("restarted party quote commitment differs from its sealed run checkpoint".into());
+                    }
+                }
                 Self::encoded_quote(
                     job_id,
-                    QuoteMessage::Evaluations(node.inner().evaluations(&circuit.key)),
+                    QuoteMessage::Evaluations(evaluations),
                 )
             }
             "quote_bind" => {
                 let job_id = Self::job_id(params)?;
+                let bind_digest = Self::quote_bind_digest(params)?;
                 let evaluations = Self::decode_wires(params, "evaluations")?
                     .into_iter()
                     .map(|raw| match decode_quote(&raw)? {
@@ -3757,19 +3958,52 @@ impl ProofParty {
                         "quote winner is outside the registered policy set".to_string()
                     })?,
                 );
-                let job = self.job_mut(&job_id)?;
-                let node = job
-                    .quote
-                    .take()
-                    .ok_or_else(|| "complete quote node was already bound".to_string())?
-                    .into_inner()
-                    .bind(&circuit.key, &statement)?;
-                let relation = node.relation_evaluations(&circuit, &public)?;
-                job.quote_bound = Some(node);
-                job.quote_statement = Some(statement);
-                job.quote_public = Some(public);
-                job.winning_policy_digest = Some(winning_policy_digest);
-                job.quote_context = Some(context);
+                let (relation, persistence_digest, persistence_run, persistence_run_digest, expected_quote_digest, quote_evaluation_digest, already_bound) = {
+                    let job = self.job_mut(&job_id)?;
+                    let quote_evaluation_digest = job.quote_evaluations.as_ref()
+                        .ok_or_else(|| "quote evaluations were not checkpointed before binding".to_string())
+                        .and_then(|evaluations| Self::quote_evaluation_digest(job_id, evaluations))?;
+                    if let Some(node) = job.quote_bound.as_ref() {
+                        let relation = node.relation_evaluations(&circuit, &public)?;
+                        (relation, hex::encode(job.persistence_digest), job.persistence_run, hex::encode(job.persistence_run_digest), hex::encode(job.expected_quote_digest), hex::encode(quote_evaluation_digest), true)
+                    } else {
+                        let node = job.quote.take()
+                            .ok_or_else(|| "complete quote node was already bound".to_string())?
+                            .into_inner().bind(&circuit.key, &statement)?;
+                        let relation = node.relation_evaluations(&circuit, &public)?;
+                        job.quote_bound = Some(node);
+                        job.quote_statement = Some(statement);
+                        job.quote_public = Some(public);
+                        job.winning_policy_digest = Some(winning_policy_digest);
+                        job.quote_context = Some(context);
+                        (relation, hex::encode(job.persistence_digest), job.persistence_run, hex::encode(job.persistence_run_digest), hex::encode(job.expected_quote_digest), hex::encode(quote_evaluation_digest), false)
+                    }
+                };
+                if self.recovered_quote_jobs.remove(&job_id) || already_bound {
+                    let expected = self.quote_recovery.get(&job_id)
+                        .ok_or_else(|| "quote recovery checkpoint is absent".to_string())?;
+                    if expected.persistence_digest != persistence_digest
+                        || expected.persistence_run != persistence_run
+                        || expected.persistence_run_digest != persistence_run_digest
+                        || expected.expected_quote_digest != expected_quote_digest
+                        || expected.quote_evaluation_digest != quote_evaluation_digest
+                        || expected.quote_bind_digest != hex::encode(bind_digest)
+                    {
+                        self.state_healthy = false;
+                        return Err("restarted quote statement differs from its sealed recovery checkpoint".into());
+                    }
+                } else {
+                    self.quote_recovery.insert(job_id, DurableQuoteRecovery {
+                        persistence_digest,
+                        persistence_run,
+                        persistence_run_digest,
+                        expected_quote_digest,
+                        quote_bind_digest: hex::encode(bind_digest),
+                        quote_evaluation_digest,
+                        used_round_ids: Vec::new(),
+                    });
+                    self.persist()?;
+                }
                 Self::encoded_quote(job_id, QuoteMessage::RelationEvaluations(relation))
             }
             "quote_relation_bind" => {
@@ -3809,15 +4043,20 @@ impl ProofParty {
             }
             "quote_round1" => {
                 let job_id = Self::job_id(params)?;
+                let round_id = Self::hex32(params.get("round_id"), "round_id")?;
+                let checkpoint = self.quote_recovery.get_mut(&job_id)
+                    .ok_or_else(|| "quote recovery checkpoint is absent".to_string())?;
+                if checkpoint.used_round_ids.contains(&hex::encode(round_id)) {
+                    return Err("quote proof round identifier was already used on this node".into());
+                }
+                checkpoint.used_round_ids.push(hex::encode(round_id));
+                self.persist()?;
                 let circuit = QuoteCircuit::try_new(
                     self.config.quote_eligibility_bits - 2,
                     self.config.quote_span_bits,
                 )
                 .map_err(str::to_string)?;
                 let job = self.job_mut(&job_id)?;
-                if job.quote_round1.is_some() {
-                    return Err("quote round one was already issued for this job".into());
-                }
                 if job.quote_relations.is_none() {
                     return Err("quote relation statement is not bound".into());
                 }
@@ -3833,9 +4072,13 @@ impl ProofParty {
                     .quote_context
                     .as_deref()
                     .ok_or_else(|| "quote context is absent".to_string())?;
+                // Any old attempt is discarded. Its proof nonce is never used
+                // in a response; only this fresh, uniquely burned attempt can complete.
+                job.quote_round1 = None;
                 let (seal, secret, round) =
                     node.prepare_round1(&circuit, public, context, &mut rand_core::OsRng)?;
                 job.quote_round1 = Some(secret);
+                job.quote_round_attempt = Some(round_id);
                 Ok(json!({
                     "seal": Self::encoded_quote(job_id, QuoteMessage::Round1Seal(seal))?,
                     "round": Self::encoded_quote(job_id, QuoteMessage::Round1(round))?,
@@ -3843,6 +4086,7 @@ impl ProofParty {
             }
             "quote_round2" => {
                 let job_id = Self::job_id(params)?;
+                let round_id = Self::hex32(params.get("round_id"), "round_id")?;
                 let raw = Self::one_wire(params, "challenge")?;
                 let challenge = match decode_quote(&raw)? {
                     QuoteEnvelope {
@@ -3857,6 +4101,9 @@ impl ProofParty {
                 )
                 .map_err(str::to_string)?;
                 let job = self.job_mut(&job_id)?;
+                if job.quote_round_attempt != Some(round_id) {
+                    return Err("quote response does not match the active proof round".into());
+                }
                 let secret = job.quote_round1.take().ok_or_else(|| {
                     "quote first-round secret is absent or already consumed".to_string()
                 })?;
@@ -3872,6 +4119,7 @@ impl ProofParty {
                         secret,
                         &challenge,
                     )?;
+                job.quote_round_attempt = None;
                 Self::encoded_quote(job_id, QuoteMessage::Round2(response))
             }
             "optimistic_quote_propose" => {
@@ -3901,6 +4149,10 @@ impl ProofParty {
                 }
                 job.expected_quote_digest = digest;
                 job.optimistic_quote = Some(digest);
+                let checkpoint = self.quote_recovery.get_mut(&job_id)
+                    .ok_or_else(|| "optimistic quote has no durable proof recovery checkpoint".to_string())?;
+                checkpoint.expected_quote_digest = hex::encode(digest);
+                self.persist()?;
                 Ok(json!({"quote_digest":hex::encode(digest),"assurance":"optimistic"}))
             }
             "quote_finalize" => {
@@ -4875,5 +5127,126 @@ mod bounded_request_tests {
         assert!(encode_bounded_response(&response)
             .unwrap_err()
             .contains("fixed bound"));
+    }
+}
+
+#[cfg(test)]
+mod quote_recovery_checkpoint_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn config(root: &Path) -> ProofPartyConfig {
+        ProofPartyConfig {
+            recipient_opening_keys: Vec::new(),
+            node: 0,
+            allowed_root: root.to_path_buf(),
+            state_file: root.join("proof-state.qps"),
+            state_passphrase: vec![0x63; 32],
+            n_mm: 4,
+            n_parties: 7,
+            threshold: 2,
+            amount_bits: 16,
+            price_bits: 32,
+            remainder_bits: 32,
+            complete_quote_proof: true,
+            quote_eligibility_bits: 34,
+            quote_span_bits: 32,
+            trusted_defmi_receipt_public: None,
+            allow_health_signing: false,
+        }
+    }
+
+    #[test]
+    fn encrypted_quote_checkpoint_and_burned_round_ids_survive_restart() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let job = [0x21; 32];
+        let round = [0x42; 32];
+        let mut party = ProofParty::new(config(root.path())).unwrap();
+        party.reserved.insert(job);
+        party.quote_recovery.insert(job, DurableQuoteRecovery {
+            persistence_digest: hex::encode([0x11; 32]),
+            persistence_run: 2,
+            persistence_run_digest: hex::encode([0x55; 32]),
+            expected_quote_digest: hex::encode([0x22; 32]),
+            quote_bind_digest: hex::encode([0x33; 32]),
+            quote_evaluation_digest: hex::encode([0x44; 32]),
+            used_round_ids: vec![hex::encode(round)],
+        });
+        party.persist().unwrap();
+
+        let recovered = ProofParty::new(config(root.path())).unwrap();
+        assert!(recovered.reserved.contains(&job));
+        let checkpoint = recovered.quote_recovery.get(&job).unwrap();
+        assert_eq!(checkpoint.persistence_digest, hex::encode([0x11; 32]));
+        assert_eq!(checkpoint.persistence_run, 2);
+        assert_eq!(checkpoint.persistence_run_digest, hex::encode([0x55; 32]));
+        assert_eq!(checkpoint.expected_quote_digest, hex::encode([0x22; 32]));
+        assert_eq!(checkpoint.quote_bind_digest, hex::encode([0x33; 32]));
+        assert_eq!(checkpoint.quote_evaluation_digest, hex::encode([0x44; 32]));
+        assert_eq!(checkpoint.used_round_ids, vec![hex::encode(round)]);
+    }
+
+    #[test]
+    fn quote_statement_binding_is_stable_and_covers_public_inputs() {
+        let params = json!({
+            "job_id": hex::encode([0x21; 32]),
+            "public": {"qty_commitment": "same", "market": 7},
+            "winner_index": 0,
+            "winner_value": 19,
+            "quote_context": "request-bound-context",
+        });
+        let expected = ProofParty::quote_bind_digest(&params).unwrap();
+        assert_eq!(expected, ProofParty::quote_bind_digest(&params).unwrap());
+        let mut changed = params;
+        changed["winner_value"] = json!(20);
+        assert_ne!(expected, ProofParty::quote_bind_digest(&changed).unwrap());
+    }
+
+    #[test]
+    fn sealed_quote_run_digest_survives_later_appended_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/persistence/Transactions-P0.data");
+        let original = fs::read(fixture).unwrap();
+        let header_len = usize::try_from(u64::from_le_bytes(original[..8].try_into().unwrap())).unwrap();
+        let data_offset = 8 + header_len;
+        let sample = original[data_offset..].to_vec();
+        let config = ProofPartyConfig {
+            n_mm: 1,
+            amount_bits: 1,
+            price_bits: 1,
+            remainder_bits: 1,
+            quote_eligibility_bits: 1,
+            quote_span_bits: 1,
+            ..config(root.path())
+        };
+        let per_run = quote_proof_values_per_run(
+            config.n_mm,
+            config.amount_bits,
+            config.price_bits,
+            config.remainder_bits,
+            config.quote_eligibility_bits,
+            config.quote_span_bits,
+        ).unwrap();
+        let path = root.path().join("Transactions-P0.data");
+        let mut bytes = original[..data_offset].to_vec();
+        for _ in 0..per_run { bytes.extend_from_slice(&sample); }
+        let second_run_start = bytes.len();
+        for _ in 0..per_run {
+            let mut changed = sample.clone();
+            changed[0] ^= 1;
+            bytes.extend_from_slice(&changed);
+        }
+        fs::write(&path, &bytes).unwrap();
+        let first_digest = ProofParty::persistence_run_digest(&path, &config, 0).unwrap();
+        let second_digest = ProofParty::persistence_run_digest(&path, &config, 1).unwrap();
+        assert_ne!(first_digest, second_digest);
+
+        for _ in 0..per_run { bytes.extend_from_slice(&sample); }
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(first_digest, ProofParty::persistence_run_digest(&path, &config, 0).unwrap());
+        assert_eq!(second_digest, ProofParty::persistence_run_digest(&path, &config, 1).unwrap());
+        assert!(bytes.len() > second_run_start);
     }
 }

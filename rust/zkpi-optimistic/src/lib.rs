@@ -367,6 +367,13 @@ impl OptimisticState {
         self.claims.get(&hex::encode(id))
     }
 
+    /// Original enrollment for this job, including its immutable parent and expiry.
+    pub fn registered_execution(
+        &self, network: Digest32, application: Digest32, job: Digest32,
+    ) -> Result<Option<&RegisteredExecution>, String> {
+        Ok(self.executions.get(&scoped_job_key(network, application, job)?))
+    }
+
     pub fn bond(&self, asset: Digest32, owner: Digest32) -> BondAccount {
         self.bonds
             .get(&bond_key(asset, owner))
@@ -812,9 +819,13 @@ fn digest<T: Serialize>(domain: &[u8], value: &T) -> Result<Digest32, String> {
 }
 
 fn job_key(context: &ExecutionContext) -> Result<String, String> {
+    scoped_job_key(context.network, context.application, context.job)
+}
+
+fn scoped_job_key(network: Digest32, application: Digest32, job: Digest32) -> Result<String, String> {
     Ok(hex::encode(digest(
         b"zkFMI:optimistic:job:v1",
-        &(context.network, context.application, context.job),
+        &(network, application, job),
     )?))
 }
 
