@@ -1777,6 +1777,18 @@ impl ProofParty {
         Ok(Sha256::new().chain_update(b"zkFMI:quote-recovery:statement:v1").chain_update(bytes).finalize().into())
     }
 
+    fn authenticated_resume_digest(
+        job_id: [u8; 32],
+        accepted_digest: [u8; 32],
+        supplied_digest: [u8; 32],
+    ) -> Result<[u8; 32], String> {
+        if supplied_digest == accepted_digest || supplied_digest == job_id {
+            Ok(accepted_digest)
+        } else {
+            Err("proof job quote digest differs from its authenticated checkpoint".into())
+        }
+    }
+
     fn quote_evaluation_digest(job_id: [u8; 32], evaluations: &QuoteNodeEvaluations) -> Result<[u8; 32], String> {
         let wire = encode_quote(&QuoteEnvelope {
             job_id,
@@ -3860,14 +3872,31 @@ impl ProofParty {
                 Ok(json!({"ready":true,"reloaded":true,"party":self.config.node as usize + 1}))
             }
             "load_or_resume_quote" => {
-                if self.reserved.contains(&Self::job_id(params)?) {
-                    if !self.quote_recovery.contains_key(&Self::job_id(params)?) {
+                let job_id = Self::job_id(params)?;
+                if self.reserved.contains(&job_id) {
+                    let Some(checkpoint) = self.quote_recovery.get(&job_id) else {
                         return Err("used proof job has no authenticated quote recovery checkpoint".into());
+                    };
+                    let supplied = Self::hex32(params.get("quote_digest"), "quote_digest")?;
+                    let accepted = Self::hex32(
+                        Some(&Value::String(checkpoint.expected_quote_digest.clone())),
+                        "stored quote recovery quote digest",
+                    )?;
+                    let authenticated_digest = Self::authenticated_resume_digest(job_id, accepted, supplied)?;
+                    if supplied == job_id && supplied != accepted {
+                        // A gateway restart may only know the stable job id
+                        // before it reconstructs the signed optimistic quote.
+                        // Use the AEAD-authenticated accepted digest internally;
+                        // never overwrite it with the caller's placeholder.
+                        let mut authenticated = params.clone();
+                        authenticated["quote_digest"] = Value::String(hex::encode(authenticated_digest));
+                        self.dispatch("resume_quote", &authenticated)
+                    } else {
+                        self.dispatch("resume_quote", params)
                     }
-                    self.dispatch("resume_quote", params)
                 } else {
-                    if self.quote_recovery.contains_key(&Self::job_id(params)?)
-                        || self.completed.contains(&Self::job_id(params)?)
+                    if self.quote_recovery.contains_key(&job_id)
+                        || self.completed.contains(&job_id)
                     {
                         return Err("proof job state is inconsistent and cannot be reloaded".into());
                     }
@@ -5201,6 +5230,15 @@ mod quote_recovery_checkpoint_tests {
         let mut changed = params;
         changed["winner_value"] = json!(20);
         assert_ne!(expected, ProofParty::quote_bind_digest(&changed).unwrap());
+    }
+
+    #[test]
+    fn resume_accepts_only_the_saved_quote_digest_or_stable_job_id() {
+        let job = [0x21; 32];
+        let accepted = [0x42; 32];
+        assert_eq!(ProofParty::authenticated_resume_digest(job, accepted, accepted).unwrap(), accepted);
+        assert_eq!(ProofParty::authenticated_resume_digest(job, accepted, job).unwrap(), accepted);
+        assert!(ProofParty::authenticated_resume_digest(job, accepted, [0x63; 32]).is_err());
     }
 
     #[test]
