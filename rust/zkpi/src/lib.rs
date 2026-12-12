@@ -1118,12 +1118,78 @@ pub struct FileNullifierStore {
     path: std::path::PathBuf,
 }
 
-struct LockFileGuard(std::path::PathBuf);
+#[cfg(unix)]
+fn open_locked_nullifier_file(path: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::io::AsRawFd as _;
 
-impl Drop for LockFileGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("failed to open nullifier journal safely: {e}"))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat nullifier journal fd: {e}"))?;
+    if !fd_meta.is_file() {
+        return Err("nullifier journal path is not a regular file".into());
     }
+    let path_meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to lstat nullifier journal path: {e}"))?;
+    if !path_meta.file_type().is_file()
+        || path_meta.dev() != fd_meta.dev()
+        || path_meta.ino() != fd_meta.ino()
+    {
+        return Err("nullifier journal path changed or is not a canonical regular file".into());
+    }
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(format!(
+            "failed to acquire OS exclusive lock on nullifier journal: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_locked_nullifier_file(path: &std::path::Path) -> Result<std::fs::File, String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(path)
+        .map_err(|e| format!("failed to open nullifier journal: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("failed to stat nullifier journal: {e}"))?
+        .is_file()
+    {
+        return Err("nullifier journal path is not a regular file".into());
+    }
+    Ok(file)
+}
+
+fn read_nullifiers_from_locked_file(file: &mut std::fs::File) -> Result<Vec<[u8; 32]>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to seek nullifier journal: {e}"))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read nullifier journal: {e}"))?;
+    if !bytes.len().is_multiple_of(32) {
+        return Err("corrupted nullifier journal: length not divisible by 32".into());
+    }
+    Ok(bytes
+        .chunks_exact(32)
+        .map(|c| {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(c);
+            arr
+        })
+        .collect())
 }
 
 impl FileNullifierStore {
@@ -1131,66 +1197,26 @@ impl FileNullifierStore {
         Self { path: path.into() }
     }
 
-    fn acquire_lock(&self) -> Result<LockFileGuard, String> {
-        let mut lock_path = self.path.as_os_str().to_os_string();
-        lock_path.push(".lock");
-        let lock_path = std::path::PathBuf::from(lock_path);
-        for _ in 0..200 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(_) => return Ok(LockFileGuard(lock_path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(e) => return Err(format!("failed to acquire nullifier lock: {e}")),
-            }
-        }
-        Err("timed out acquiring nullifier journal lock".into())
-    }
-
-    fn load_unlocked(&self) -> Result<Vec<[u8; 32]>, String> {
+    /// Load all previously persisted 32-byte nullifiers under an OS exclusive file lock.
+    pub fn load(&self) -> Result<Vec<[u8; 32]>, String> {
         if !self.path.exists() {
             return Ok(Vec::new());
         }
-        let bytes = std::fs::read(&self.path)
-            .map_err(|e| format!("failed to read nullifier journal: {e}"))?;
-        if !bytes.len().is_multiple_of(32) {
-            return Err("corrupted nullifier journal: length not divisible by 32".into());
-        }
-        Ok(bytes
-            .chunks_exact(32)
-            .map(|c| {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(c);
-                arr
-            })
-            .collect())
+        let mut file = open_locked_nullifier_file(&self.path)?;
+        read_nullifiers_from_locked_file(&mut file)
     }
 
-    /// Load all previously persisted 32-byte nullifiers under the journal lock.
-    pub fn load(&self) -> Result<Vec<[u8; 32]>, String> {
-        let _guard = self.acquire_lock()?;
-        self.load_unlocked()
-    }
-
-    /// Atomically verify `nullifier` is absent, append it, and `sync_data` under
-    /// an exclusive lock so concurrent threads/processes cannot double-spend.
+    /// Atomically verify `nullifier` is absent, append it, and `sync_data` under an OS
+    /// exclusive file lock (`flock`) with `O_NOFOLLOW` and inode verification.
     pub fn check_and_append(&self, nullifier: [u8; 32]) -> Result<(), String> {
-        use std::io::Write as _;
-        let _guard = self.acquire_lock()?;
-        let existing = self.load_unlocked()?;
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let mut file = open_locked_nullifier_file(&self.path)?;
+        let existing = read_nullifiers_from_locked_file(&mut file)?;
         if existing.contains(&nullifier) {
             return Err("nullifier already spent in durable journal".into());
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("failed to open nullifier journal: {e}"))?;
-        file.write_all(&nullifier)
+        file.seek(SeekFrom::End(0))
+            .and_then(|_| file.write_all(&nullifier))
             .and_then(|()| file.sync_data())
             .map_err(|e| format!("failed to sync nullifier journal: {e}"))
     }

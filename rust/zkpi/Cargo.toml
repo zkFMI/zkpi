@@ -17,6 +17,7 @@ serde_json.workspace = true
 rand_core.workspace = true
 frost-ristretto255.workspace = true
 frost-core.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 zkfmi-measure.workspace = true

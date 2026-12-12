@@ -1571,6 +1571,7 @@ dependencies = [
  "curve25519-dalek",
  "frost-core",
  "frost-ristretto255",
+ "libc",
  "merlin",
  "rand",
  "rand_core 0.6.4",
