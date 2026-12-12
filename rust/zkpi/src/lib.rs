@@ -1123,35 +1123,41 @@ fn open_locked_nullifier_file(path: &std::path::Path) -> Result<std::fs::File, S
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::os::unix::io::AsRawFd as _;
 
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("failed to open nullifier journal safely: {e}"))?;
-    let fd_meta = file
-        .metadata()
-        .map_err(|e| format!("failed to stat nullifier journal fd: {e}"))?;
-    if !fd_meta.is_file() {
-        return Err("nullifier journal path is not a regular file".into());
+    const MAX_LOCK_RETRIES: usize = 8;
+    for _ in 0..MAX_LOCK_RETRIES {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!("failed to open nullifier journal safely: {e}"))?;
+        let fd_meta = file
+            .metadata()
+            .map_err(|e| format!("failed to stat nullifier journal fd: {e}"))?;
+        if !fd_meta.is_file() {
+            return Err("nullifier journal path is not a regular file".into());
+        }
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "failed to acquire OS exclusive lock on nullifier journal: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // Re-verify canonical path -> (dev, ino) AFTER acquiring LOCK_EX to eliminate
+        // TOCTOU swaps while waiting on the lock.
+        let path_meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to lstat nullifier journal path after lock: {e}"))?;
+        if !path_meta.file_type().is_file() {
+            return Err("nullifier journal path is not a regular file after lock".into());
+        }
+        if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() {
+            return Ok(file);
+        }
+        // Path was replaced while waiting for the lock; drop stale fd and retry.
     }
-    let path_meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to lstat nullifier journal path: {e}"))?;
-    if !path_meta.file_type().is_file()
-        || path_meta.dev() != fd_meta.dev()
-        || path_meta.ino() != fd_meta.ino()
-    {
-        return Err("nullifier journal path changed or is not a canonical regular file".into());
-    }
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(format!(
-            "failed to acquire OS exclusive lock on nullifier journal: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(file)
+    Err("nullifier journal path changed repeatedly while acquiring exclusive lock".into())
 }
 
 #[cfg(not(unix))]
