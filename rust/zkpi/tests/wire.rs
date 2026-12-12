@@ -6,7 +6,7 @@
 //! and fail the first, and it is the first that decides whether two venues can
 //! settle the same instruction.
 
-use zkpi::wire::{decode, encode, fingerprint, spec, WireError, HYBRID_VERSION, MAGIC};
+use zkpi::wire::{decode, encode, fingerprint, spec, WireError, PQC_VERSION, MAGIC};
 use zkpi::wire_vectors;
 
 #[test]
@@ -79,14 +79,14 @@ fn every_shipped_vector_does_what_it_says() {
 #[test]
 fn a_version_this_build_does_not_know_is_refused_and_not_guessed_at() {
     let mut bytes = encode(&wire_vectors::sample());
-    bytes[MAGIC.len()..MAGIC.len() + 2].copy_from_slice(&(HYBRID_VERSION + 1).to_be_bytes());
+    bytes[MAGIC.len()..MAGIC.len() + 2].copy_from_slice(&(PQC_VERSION + 1).to_be_bytes());
     assert_eq!(
         decode(&bytes).err(),
-        Some(WireError::UnknownVersion(HYBRID_VERSION + 1))
+        Some(WireError::UnknownVersion(PQC_VERSION + 1))
     );
     // and the message says why, because guessing at a layout is the failure
     // that settles a different payment rather than none
-    assert!(WireError::UnknownVersion(HYBRID_VERSION + 1)
+    assert!(WireError::UnknownVersion(PQC_VERSION + 1)
         .to_string()
         .contains("valid point"));
 }

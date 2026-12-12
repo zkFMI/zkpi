@@ -7,12 +7,30 @@ Hybrid instructions require both the classical signature and the ML-DSA-65 quoru
 | --- | ---: | --- |
 | magic | 8 | QOMMZKPI |
 | version | 2 | 3 |
-| classical body length | 4 | at most 1 MiB |
-| classical body | that many | complete canonical version 1 or 2; nested version 3 is forbidden |
+| body length | 4 | at most 16 MiB |
+| body | that many | complete canonical version 1, 2, or 4 (PQC); nested version 3 is forbidden |
 | PQ approval length | 4 | at most 1 MiB |
 | PQ approval | that many | canonical ZKPQQRM1 envelope |
 
 The ZKPQQRM1 approval contains magic (8), format version (u16), suite ID/version (u16 each), committee epoch (u64), committee SHA-256 (32), and signer count (u16, 1..64). Each signer contains node ID (u16), key-ID byte length (u32, 1..256), UTF-8 key ID, key generation (u32) and exactly 3309 ML-DSA-65 signature bytes. All integers are big-endian. Signers must be strictly increasing and unique; unknown versions/suites, truncated data and trailing bytes are refused.
+
+## Version 4 PQC body
+
+Version 4 replaces Bulletproof / threshold range proofs with SHAKE256 VOLE-in-the-head range proofs over salted SHA-512 commitments bound to a `DeploymentCryptoPolicy` (`PqcMode::On`). The 32-byte `amount commitment` and `price commitment` fields MUST equal `PartialInstruction::pqc_commitment_point` derived from the 64-byte PQC commitments.
+
+| field | bytes | what |
+| --- | ---: | --- |
+| header & handles | 306 | magic (8), version=4 (2), bound amount/price/asset/payer/payee points (5x32), deadline (8), nonce (32), quote proof digest (32), signature (64) |
+| policy length | 4 | UTF-8 canonical JSON of `DeploymentCryptoPolicy` |
+| policy | that many | deployment policy (`mode == "on"`) |
+| amount context | 32 | SHA-512 commitment object context |
+| amount PQC commitment | 64 | salted SHA-512 commitment |
+| amount proof length | 4 | VOLE-in-the-head proof byte length |
+| amount proof | that many | SHAKE256 VOLE-in-the-head range proof |
+| price context | 32 | SHA-512 commitment object context |
+| price PQC commitment | 64 | salted SHA-512 commitment |
+| price proof length | 4 | VOLE-in-the-head proof byte length |
+| price proof | that many | SHAKE256 VOLE-in-the-head range proof |
 
 Typed zkPI version 2 carries a hybrid payment body and appends a length-prefixed PQ approval to the existing context and classical typed authorization. Both approvals must use the registered committee. Classical typed version 1 cannot carry a hybrid base payment.
 

@@ -67,6 +67,7 @@ pub const MAGIC: &[u8; 8] = b"QOMMZKPI";
 pub const LEGACY_VERSION: u16 = 1;
 pub const VERSION: u16 = 2;
 pub const HYBRID_VERSION: u16 = 3;
+pub const PQC_VERSION: u16 = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WireError {
@@ -178,6 +179,7 @@ fn encode_classical(instruction: &Instruction) -> Vec<u8> {
     let version = match (&instruction.ranges, &instruction.quote_binding) {
         (RangeEvidence::Bulletproof { .. }, QuoteBinding::LegacyPackedKey(_)) => LEGACY_VERSION,
         (RangeEvidence::Threshold { .. }, QuoteBinding::ProofDigest(_)) => VERSION,
+        (RangeEvidence::PostQuantum { .. }, QuoteBinding::ProofDigest(_)) => PQC_VERSION,
         _ => panic!("zkPI range evidence and quote binding belong to different wire versions"),
     };
     out.extend_from_slice(&version.to_be_bytes());
@@ -224,6 +226,27 @@ fn encode_classical(instruction: &Instruction) -> Vec<u8> {
                 out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                 out.extend_from_slice(&bytes);
             }
+        }
+        RangeEvidence::PostQuantum {
+            policy,
+            amount_context,
+            amount_commitment,
+            amount_proof,
+            price_context,
+            price_commitment,
+            price_proof,
+        } => {
+            let policy_json = serde_json::to_vec(policy).expect("PQC policy serialises");
+            out.extend_from_slice(&(policy_json.len() as u32).to_be_bytes());
+            out.extend_from_slice(&policy_json);
+            out.extend_from_slice(amount_context);
+            out.extend_from_slice(amount_commitment);
+            out.extend_from_slice(&(amount_proof.len() as u32).to_be_bytes());
+            out.extend_from_slice(amount_proof);
+            out.extend_from_slice(price_context);
+            out.extend_from_slice(price_commitment);
+            out.extend_from_slice(&(price_proof.len() as u32).to_be_bytes());
+            out.extend_from_slice(price_proof);
         }
     }
     out
@@ -294,13 +317,16 @@ pub fn decode(bytes: &[u8]) -> Result<Instruction, WireError> {
     let version = r.u16("version")?;
     if version == HYBRID_VERSION {
         let length = r.u32("classical instruction length")? as usize;
-        if length > 1 << 20 {
+        if length > 16 << 20 {
             return Err(WireError::BadSignature);
         }
         let body = r.take(length, "classical instruction")?;
         // Bound recursion before parsing the inner compatibility format.
         let inner_version = body.get(8..10).ok_or(WireError::BadSignature)?;
-        if inner_version != LEGACY_VERSION.to_be_bytes() && inner_version != VERSION.to_be_bytes() {
+        if inner_version != LEGACY_VERSION.to_be_bytes()
+            && inner_version != VERSION.to_be_bytes()
+            && inner_version != PQC_VERSION.to_be_bytes()
+        {
             return Err(WireError::BadSignature);
         }
         let mut instruction = decode(body)?;
@@ -314,7 +340,7 @@ pub fn decode(bytes: &[u8]) -> Result<Instruction, WireError> {
         instruction.pq_approval = Some(approval);
         return Ok(instruction);
     }
-    if version != LEGACY_VERSION && version != VERSION {
+    if version != LEGACY_VERSION && version != VERSION && version != PQC_VERSION {
         return Err(WireError::UnknownVersion(version));
     }
     let amount_commitment = r.point("amount commitment")?;
@@ -353,12 +379,37 @@ pub fn decode(bytes: &[u8]) -> Result<Instruction, WireError> {
             price: proofs.next().unwrap(),
             commitments,
         }
-    } else {
+    } else if version == VERSION {
         let amount_len = r.u32("threshold amount range proof")? as usize;
         let amount = decode_threshold_range(r.take(amount_len, "threshold amount range proof")?)?;
         let price_len = r.u32("threshold price range proof")? as usize;
         let price = decode_threshold_range(r.take(price_len, "threshold price range proof")?)?;
         RangeEvidence::Threshold { amount, price }
+    } else {
+        let policy_len = r.u32("PQC deployment policy")? as usize;
+        if policy_len > 1024 {
+            return Err(WireError::BadSignature);
+        }
+        let policy: zkfmi_crypto::mode::DeploymentCryptoPolicy =
+            serde_json::from_slice(r.take(policy_len, "PQC deployment policy")?)
+                .map_err(|_| WireError::BadSignature)?;
+        let amount_context: [u8; 32] = r.take(32, "PQC amount context")?.try_into().unwrap();
+        let amount_commitment: [u8; 64] = r.take(64, "PQC amount commitment")?.try_into().unwrap();
+        let amount_proof_len = r.u32("PQC amount range proof")? as usize;
+        let amount_proof = r.take(amount_proof_len, "PQC amount range proof")?.to_vec();
+        let price_context: [u8; 32] = r.take(32, "PQC price context")?.try_into().unwrap();
+        let price_commitment: [u8; 64] = r.take(64, "PQC price commitment")?.try_into().unwrap();
+        let price_proof_len = r.u32("PQC price range proof")? as usize;
+        let price_proof = r.take(price_proof_len, "PQC price range proof")?.to_vec();
+        RangeEvidence::PostQuantum {
+            policy,
+            amount_context,
+            amount_commitment,
+            amount_proof,
+            price_context,
+            price_commitment,
+            price_proof,
+        }
     };
     if r.at != bytes.len() {
         return Err(WireError::Trailing(bytes.len() - r.at));
@@ -413,8 +464,11 @@ pub fn spec() -> String {
     let mut out = String::new();
     out.push_str("# zkPI on the wire, version 3\n\n");
     out.push_str("Hybrid instructions require both the classical signature and the ML-DSA-65 quorum approval under the venue's enrolled committee. The wire contains no self-authorizing PQ policy. The verifier checks node/key identity, generation, committee epoch, validity and distinct signers before consuming the payment nullifier.\n\n");
-    out.push_str("| outer field | bytes | meaning |\n| --- | ---: | --- |\n| magic | 8 | QOMMZKPI |\n| version | 2 | 3 |\n| classical body length | 4 | at most 1 MiB |\n| classical body | that many | complete canonical version 1 or 2; nested version 3 is forbidden |\n| PQ approval length | 4 | at most 1 MiB |\n| PQ approval | that many | canonical ZKPQQRM1 envelope |\n\n");
+    out.push_str("| outer field | bytes | meaning |\n| --- | ---: | --- |\n| magic | 8 | QOMMZKPI |\n| version | 2 | 3 |\n| body length | 4 | at most 16 MiB |\n| body | that many | complete canonical version 1, 2, or 4 (PQC); nested version 3 is forbidden |\n| PQ approval length | 4 | at most 1 MiB |\n| PQ approval | that many | canonical ZKPQQRM1 envelope |\n\n");
     out.push_str("The ZKPQQRM1 approval contains magic (8), format version (u16), suite ID/version (u16 each), committee epoch (u64), committee SHA-256 (32), and signer count (u16, 1..64). Each signer contains node ID (u16), key-ID byte length (u32, 1..256), UTF-8 key ID, key generation (u32) and exactly 3309 ML-DSA-65 signature bytes. All integers are big-endian. Signers must be strictly increasing and unique; unknown versions/suites, truncated data and trailing bytes are refused.\n\n");
+    out.push_str("## Version 4 PQC body\n\n");
+    out.push_str("Version 4 replaces Bulletproof / threshold range proofs with SHAKE256 VOLE-in-the-head range proofs over salted SHA-512 commitments bound to a `DeploymentCryptoPolicy` (`PqcMode::On`). The 32-byte `amount commitment` and `price commitment` fields MUST equal `PartialInstruction::pqc_commitment_point` derived from the 64-byte PQC commitments.\n\n");
+    out.push_str("| field | bytes | what |\n| --- | ---: | --- |\n| header & handles | 306 | magic (8), version=4 (2), bound amount/price/asset/payer/payee points (5x32), deadline (8), nonce (32), quote proof digest (32), signature (64) |\n| policy length | 4 | UTF-8 canonical JSON of `DeploymentCryptoPolicy` |\n| policy | that many | deployment policy (`mode == \"on\"`) |\n| amount context | 32 | SHA-512 commitment object context |\n| amount PQC commitment | 64 | salted SHA-512 commitment |\n| amount proof length | 4 | VOLE-in-the-head proof byte length |\n| amount proof | that many | SHAKE256 VOLE-in-the-head range proof |\n| price context | 32 | SHA-512 commitment object context |\n| price PQC commitment | 64 | salted SHA-512 commitment |\n| price proof length | 4 | VOLE-in-the-head proof byte length |\n| price proof | that many | SHAKE256 VOLE-in-the-head range proof |\n\n");
     out.push_str("Typed zkPI version 2 carries a hybrid payment body and appends a length-prefixed PQ approval to the existing context and classical typed authorization. Both approvals must use the registered committee. Classical typed version 1 cannot carry a hybrid base payment.\n\n## Version 2 classical body\n\n");
     out.push_str(
         "Big-endian throughout. Every field is fixed-width or \

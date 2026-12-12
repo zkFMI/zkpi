@@ -478,3 +478,71 @@ pub fn build_partial_instruction(
     )
     .map_err(str::to_string)
 }
+
+/// Build a post-quantum `PartialInstruction` backed by SHAKE256 VOLE-in-the-head
+/// range proofs over salted SHA-512 commitments bound to `policy`, `nonce`, and
+/// `quote_proof_digest`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pqc_partial_instruction(
+    bounds: &Bounds,
+    policy: zkfmi_crypto::mode::DeploymentCryptoPolicy,
+    amount_opening: &zkfmi_crypto::pqc_proof::AmountOpening,
+    price_opening: &zkfmi_crypto::pqc_proof::AmountOpening,
+    asset_commitment: RistrettoPoint,
+    payer_handle: RistrettoPoint,
+    payee_handle: RistrettoPoint,
+    deadline: u64,
+    nonce: [u8; 32],
+    quote_proof_digest: [u8; 32],
+) -> Result<PartialInstruction, String> {
+    use sha2::{Digest, Sha256};
+    let amount_context: [u8; 32] = Sha256::new()
+        .chain_update(b"ZKPI:COMMITTEE:PQC-AMOUNT:v1")
+        .chain_update(nonce)
+        .chain_update(quote_proof_digest)
+        .finalize()
+        .into();
+    let price_context: [u8; 32] = Sha256::new()
+        .chain_update(b"ZKPI:COMMITTEE:PQC-PRICE:v1")
+        .chain_update(nonce)
+        .chain_update(quote_proof_digest)
+        .finalize()
+        .into();
+    PartialInstruction::from_pqc_ranges(
+        bounds,
+        policy,
+        amount_context,
+        amount_opening,
+        price_context,
+        price_opening,
+        asset_commitment,
+        payer_handle,
+        payee_handle,
+        deadline,
+        nonce,
+        quote_proof_digest,
+    )
+    .map_err(str::to_string)
+}
+
+/// Verify and durably settle a post-quantum `Instruction` against a `Venue`
+/// pinned to `policy` and `pq_committee`, persisting every consumed nullifier to
+/// `nullifier_store` so venue restarts cannot replay settled payments.
+pub fn verify_and_settle_pqc_instruction(
+    key: Pedersen,
+    bounds: &Bounds,
+    frost_public: zkpi::frost::keys::PublicKeyPackage,
+    pq_committee: zkfmi_crypto::quorum::QuorumPolicy,
+    policy: zkfmi_crypto::mode::DeploymentCryptoPolicy,
+    nullifier_store: &zkpi::FileNullifierStore,
+    instruction: &zkpi::Instruction,
+    now: u64,
+) -> Result<(), String> {
+    let mut venue = zkpi::Venue::new(key, bounds, frost_public)
+        .require_pq_committee(pq_committee)
+        .map_err(str::to_string)?
+        .require_deployment_policy(policy)
+        .map_err(str::to_string)?;
+    venue.restore_spent_nullifiers(nullifier_store.load()?);
+    venue.settle_with_persist(instruction, now, |n| nullifier_store.check_and_append(n))
+}

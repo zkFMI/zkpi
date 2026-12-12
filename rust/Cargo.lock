@@ -1514,7 +1514,7 @@ dependencies = [
 [[package]]
 name = "zkfmi-crypto"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkfmi-crypto.git?rev=9f95ffc0bb3206517ffadb70223f2ebbcad5e908#9f95ffc0bb3206517ffadb70223f2ebbcad5e908"
+source = "git+https://github.com/zkFMI/zkfmi-crypto.git?rev=a7b96a43909fdf548fa935ea8f9cbee942b1a958#a7b96a43909fdf548fa935ea8f9cbee942b1a958"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1533,11 +1533,22 @@ dependencies = [
  "toml",
  "x25519-dalek",
  "zeroize",
+ "zkfmi-voleith",
 ]
 
 [[package]]
 name = "zkfmi-measure"
 version = "0.1.0"
+
+[[package]]
+name = "zkfmi-voleith"
+version = "0.1.0"
+source = "git+https://github.com/zkFMI/zkfmi-crypto.git?rev=a7b96a43909fdf548fa935ea8f9cbee942b1a958#a7b96a43909fdf548fa935ea8f9cbee942b1a958"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3 0.10.9",
+ "zeroize",
+]
 
 [[package]]
 name = "zkfmi-zk"

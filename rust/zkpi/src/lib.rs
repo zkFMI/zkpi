@@ -28,6 +28,12 @@ use zkfmi_zk::range::RangeCtx;
 use zkpi_proofs::threshold_range::{verify_threshold_range, ThresholdRangeProof};
 
 pub use frost_ristretto255 as frost;
+pub use zkfmi_crypto::commitment::HashCommitment;
+pub use zkfmi_crypto::mode::{DeploymentCryptoPolicy, PqcMode, ProofSecurity};
+pub use zkfmi_crypto::pqc_proof::{
+    prove_range as prove_pqc_range, verify_range as verify_pqc_range, AmountOpening,
+    CommittedValue, RangeStatement, DEFAULT_PQC_PROOF_LEVEL,
+};
 pub use zkfmi_crypto::quorum::{QuorumApproval, QuorumPolicy};
 
 /// Check a caller-enrolled PQ policy against the same classical committee.
@@ -75,6 +81,16 @@ pub enum RangeEvidence {
         amount: ThresholdRangeProof,
         price: ThresholdRangeProof,
     },
+    /// Post-quantum VOLE-in-the-head range proofs over salted SHA-512 commitments.
+    PostQuantum {
+        policy: DeploymentCryptoPolicy,
+        amount_context: [u8; 32],
+        amount_commitment: [u8; 64],
+        amount_proof: Vec<u8>,
+        price_context: [u8; 32],
+        price_commitment: [u8; 64],
+        price_proof: Vec<u8>,
+    },
 }
 
 /// What ties a zkPI to the quote computation that produced it.
@@ -93,12 +109,17 @@ impl RangeEvidence {
         matches!(self, Self::Threshold { .. })
     }
 
+    pub fn is_post_quantum(&self) -> bool {
+        matches!(self, Self::PostQuantum { .. })
+    }
+
     pub fn commitment_count(&self) -> usize {
         match self {
             Self::Bulletproof { commitments, .. } => commitments.len(),
             Self::Threshold { amount, price } => {
                 amount.bit_commitments.len() + price.bit_commitments.len()
             }
+            Self::PostQuantum { .. } => 2,
         }
     }
 
@@ -110,6 +131,11 @@ impl RangeEvidence {
             Self::Threshold { amount, price } => {
                 wire::threshold_range_encoded_len(amount) + wire::threshold_range_encoded_len(price)
             }
+            Self::PostQuantum {
+                amount_proof,
+                price_proof,
+                ..
+            } => amount_proof.len() + price_proof.len(),
         }
     }
 }
@@ -241,6 +267,25 @@ impl Instruction {
                 hasher.update(b"QOMM:QUOTE-PROOF-DIGEST:v1");
                 hasher.update(value);
             }
+        }
+        if let RangeEvidence::PostQuantum {
+            policy,
+            amount_context,
+            amount_commitment,
+            price_context,
+            price_commitment,
+            ..
+        } = &self.ranges
+        {
+            hasher.update(b"QOMM:ZKPI:PQC-COMMITMENTS:v1");
+            if let Ok(encoded_policy) = policy.encode() {
+                hasher.update((encoded_policy.len() as u64).to_be_bytes());
+                hasher.update(&encoded_policy);
+            }
+            hasher.update(amount_context);
+            hasher.update(amount_commitment);
+            hasher.update(price_context);
+            hasher.update(price_commitment);
         }
         hasher.finalize().into()
     }
@@ -561,18 +606,146 @@ impl PartialInstruction {
         self.digest_for(DEFAULT_DOMAIN)
     }
 
+    /// Deterministically bind a 64-byte PQC SHA-512 commitment into the 32-byte
+    /// instruction commitment slot via Ristretto255 hash-to-group, eliminating any
+    /// split-brain between the proved PQC commitment and the instruction commitment field.
+    pub fn pqc_commitment_point(
+        label: &[u8],
+        policy: &DeploymentCryptoPolicy,
+        context: &[u8; 32],
+        commitment: &[u8; 64],
+    ) -> Result<RistrettoPoint, &'static str> {
+        let policy_bytes = policy.encode().map_err(|_| "invalid PQC policy")?;
+        let mut hasher = Sha512::new();
+        hasher.update(b"QOMM:ZKPI:PQC-COMMITMENT-POINT:v1");
+        hasher.update((label.len() as u64).to_be_bytes());
+        hasher.update(label);
+        hasher.update((policy_bytes.len() as u64).to_be_bytes());
+        hasher.update(&policy_bytes);
+        hasher.update(context);
+        hasher.update(commitment);
+        let uniform: [u8; 64] = hasher.finalize().into();
+        Ok(RistrettoPoint::from_uniform_bytes(&uniform))
+    }
+
+    /// Construct a post-quantum payment instruction draft backed by SHAKE256
+    /// VOLE-in-the-head range proofs over salted SHA-512 commitments.
+    ///
+    /// The instruction's `amount_commitment` and `price_commitment` fields are
+    /// derived deterministically from the proved PQC commitments so no unrelated
+    /// classical Ristretto commitment can be substituted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_pqc_ranges(
+        bounds: &Bounds,
+        policy: DeploymentCryptoPolicy,
+        amount_context: [u8; 32],
+        amount_opening: &AmountOpening,
+        price_context: [u8; 32],
+        price_opening: &AmountOpening,
+        asset_commitment: RistrettoPoint,
+        payer_handle: RistrettoPoint,
+        payee_handle: RistrettoPoint,
+        deadline: u64,
+        nonce: [u8; 32],
+        quote_proof_digest: [u8; 32],
+    ) -> Result<Self, &'static str> {
+        policy
+            .require_proof_security(ProofSecurity::PostQuantum)
+            .map_err(|_| "PQC draft requires PqcMode::On")?;
+        if payer_handle.compress() == payee_handle.compress() {
+            return Err("the payer and the payee are the same handle");
+        }
+        let amount_bits =
+            u8::try_from(bounds.amount_bits).map_err(|_| "invalid amount bit width")?;
+        let price_bits = u8::try_from(bounds.price_bits).map_err(|_| "invalid price bit width")?;
+        let amount_comm = amount_opening
+            .commit(&policy, &amount_context)
+            .map_err(|_| "invalid PQC amount commitment")?;
+        let price_comm = price_opening
+            .commit(&policy, &price_context)
+            .map_err(|_| "invalid PQC price commitment")?;
+        let amount_commitment =
+            Self::pqc_commitment_point(b"amount", &policy, &amount_context, &amount_comm.0)?;
+        let price_commitment =
+            Self::pqc_commitment_point(b"price", &policy, &price_context, &price_comm.0)?;
+        let amount_stmt = RangeStatement {
+            policy: policy.clone(),
+            target: CommittedValue::new(amount_context, amount_comm),
+            bit_width: amount_bits,
+        };
+        let amount_proof = prove_pqc_range(DEFAULT_PQC_PROOF_LEVEL, &amount_stmt, amount_opening)
+            .map_err(|_| "the PQC amount is outside the published bounds")?;
+        let price_stmt = RangeStatement {
+            policy: policy.clone(),
+            target: CommittedValue::new(price_context, price_comm),
+            bit_width: price_bits,
+        };
+        let price_proof = prove_pqc_range(DEFAULT_PQC_PROOF_LEVEL, &price_stmt, price_opening)
+            .map_err(|_| "the PQC price is outside the published bounds")?;
+        Ok(Self {
+            amount_commitment,
+            price_commitment,
+            asset_commitment,
+            ranges: RangeEvidence::PostQuantum {
+                policy,
+                amount_context,
+                amount_commitment: amount_comm.0,
+                amount_proof,
+                price_context,
+                price_commitment: price_comm.0,
+                price_proof,
+            },
+            payer_handle,
+            payee_handle,
+            deadline,
+            nonce,
+            quote_binding: QuoteBinding::ProofDigest(quote_proof_digest),
+        })
+    }
+
     pub fn digest_for(&self, domain: &[u8]) -> [u8; 64] {
-        Self::digest_public_fields_for(
-            domain,
+        let mut hasher = Sha512::new();
+        hasher.update(b"QOMM:ZKPI:v2");
+        hasher.update((domain.len() as u64).to_be_bytes());
+        hasher.update(domain);
+        for point in [
             &self.amount_commitment,
             &self.price_commitment,
             &self.asset_commitment,
             &self.payer_handle,
             &self.payee_handle,
-            self.deadline,
-            self.nonce,
-            self.quote_binding,
-        )
+        ] {
+            hasher.update(point.compress().as_bytes());
+        }
+        hasher.update(self.deadline.to_be_bytes());
+        hasher.update(self.nonce);
+        match self.quote_binding {
+            QuoteBinding::LegacyPackedKey(value) => hasher.update(value.to_be_bytes()),
+            QuoteBinding::ProofDigest(value) => {
+                hasher.update(b"QOMM:QUOTE-PROOF-DIGEST:v1");
+                hasher.update(value);
+            }
+        }
+        if let RangeEvidence::PostQuantum {
+            policy,
+            amount_context,
+            amount_commitment,
+            price_context,
+            price_commitment,
+            ..
+        } = &self.ranges
+        {
+            hasher.update(b"QOMM:ZKPI:PQC-COMMITMENTS:v1");
+            if let Ok(encoded_policy) = policy.encode() {
+                hasher.update((encoded_policy.len() as u64).to_be_bytes());
+                hasher.update(&encoded_policy);
+            }
+            hasher.update(amount_context);
+            hasher.update(amount_commitment);
+            hasher.update(price_context);
+            hasher.update(price_commitment);
+        }
+        hasher.finalize().into()
     }
 
     pub fn sealed(self, signature: frost::Signature) -> Instruction {
@@ -615,6 +788,7 @@ pub struct Venue {
     max_horizon: u64,
     require_threshold_ranges: bool,
     pq_policy: Option<zkfmi_crypto::quorum::QuorumPolicy>,
+    deployment_crypto_policy: Option<DeploymentCryptoPolicy>,
 }
 
 impl Venue {
@@ -635,6 +809,7 @@ impl Venue {
             max_horizon: bounds.max_horizon,
             require_threshold_ranges: false,
             pq_policy: None,
+            deployment_crypto_policy: None,
         }
     }
 
@@ -655,6 +830,27 @@ impl Venue {
         validate_settlement_committee(&policy, &self.group_public)?;
         self.pq_policy = Some(policy);
         Ok(self)
+    }
+
+    /// Bind this venue to a deployment-wide cryptographic policy.
+    /// Under `PqcMode::On`, an enrolled PQ committee is mandatory and classical
+    /// range proofs / classical-only approvals are rejected fail-closed.
+    pub fn require_deployment_policy(
+        mut self,
+        policy: DeploymentCryptoPolicy,
+    ) -> Result<Self, &'static str> {
+        policy
+            .validate()
+            .map_err(|_| "deployment crypto policy is invalid")?;
+        if policy.mode == PqcMode::On && self.pq_policy.is_none() {
+            return Err("PQC-on venue requires an enrolled PQ committee");
+        }
+        self.deployment_crypto_policy = Some(policy);
+        Ok(self)
+    }
+
+    pub fn deployment_crypto_policy(&self) -> Option<&DeploymentCryptoPolicy> {
+        self.deployment_crypto_policy.as_ref()
     }
 
     /// Verify an application-owned canonical context with this venue's
@@ -696,7 +892,17 @@ impl Venue {
             .map_err(|_| "PQ quorum approval does not verify"),
             (Some(_), None) => Err("this venue requires the PQ quorum approval"),
             (None, Some(_)) => Err("a hybrid instruction requires an enrolled PQ committee"),
-            (None, None) => Ok(()), // Explicit classical compatibility format.
+            (None, None) => {
+                if self
+                    .deployment_crypto_policy
+                    .as_ref()
+                    .is_some_and(|p| p.mode == PqcMode::On)
+                {
+                    Err("PQC-on deployment requires an enrolled PQ committee and approval")
+                } else {
+                    Ok(()) // Explicit classical compatibility format under PqcMode::Off.
+                }
+            }
         }
     }
 
@@ -731,6 +937,17 @@ nullifier for");
         }
         if self.spent.contains(&instruction.nullifier()) {
             return Err("already settled");
+        }
+        let proof_security = match &instruction.ranges {
+            RangeEvidence::PostQuantum { .. } => ProofSecurity::PostQuantum,
+            RangeEvidence::Bulletproof { .. } | RangeEvidence::Threshold { .. } => {
+                ProofSecurity::Classical
+            }
+        };
+        if let Some(policy) = &self.deployment_crypto_policy {
+            policy
+                .require_proof_security(proof_security)
+                .map_err(|_| "instruction range proof does not satisfy deployment PQC policy")?;
         }
         match &instruction.ranges {
             RangeEvidence::Bulletproof {
@@ -786,6 +1003,59 @@ nullifier for");
                     return Err("the price is outside the published bounds");
                 }
             }
+            RangeEvidence::PostQuantum {
+                policy,
+                amount_context,
+                amount_commitment,
+                amount_proof,
+                price_context,
+                price_commitment,
+                price_proof,
+            } => {
+                policy
+                    .require_proof_security(ProofSecurity::PostQuantum)
+                    .map_err(|_| "PQC range evidence requires PqcMode::On")?;
+                if let Some(expected) = &self.deployment_crypto_policy {
+                    expected
+                        .require_same(policy)
+                        .map_err(|_| "instruction PQC policy differs from venue policy")?;
+                }
+                let expected_amount_pt = PartialInstruction::pqc_commitment_point(
+                    b"amount",
+                    policy,
+                    amount_context,
+                    amount_commitment,
+                )?;
+                let expected_price_pt = PartialInstruction::pqc_commitment_point(
+                    b"price",
+                    policy,
+                    price_context,
+                    price_commitment,
+                )?;
+                if instruction.amount_commitment.compress() != expected_amount_pt.compress()
+                    || instruction.price_commitment.compress() != expected_price_pt.compress()
+                {
+                    return Err("instruction commitment differs from proved PQC commitment");
+                }
+                let amount_bits = u8::try_from(self.amount_ranges.bits)
+                    .map_err(|_| "invalid venue amount bit width")?;
+                let price_bits = u8::try_from(self.price_ranges.bits)
+                    .map_err(|_| "invalid venue price bit width")?;
+                let amount_stmt = RangeStatement {
+                    policy: policy.clone(),
+                    target: CommittedValue::new(*amount_context, HashCommitment(*amount_commitment)),
+                    bit_width: amount_bits,
+                };
+                verify_pqc_range(DEFAULT_PQC_PROOF_LEVEL, &amount_stmt, amount_proof)
+                    .map_err(|_| "the PQC amount range proof does not verify")?;
+                let price_stmt = RangeStatement {
+                    policy: policy.clone(),
+                    target: CommittedValue::new(*price_context, HashCommitment(*price_commitment)),
+                    bit_width: price_bits,
+                };
+                verify_pqc_range(DEFAULT_PQC_PROOF_LEVEL, &price_stmt, price_proof)
+                    .map_err(|_| "the PQC price range proof does not verify")?;
+            }
         }
         self.group_public
             .verifying_key()
@@ -808,8 +1078,121 @@ nullifier for");
         Ok(())
     }
 
+    /// Atomically verify, invoke a caller-supplied durable nullifier persister,
+    /// and record the nullifier in memory so restarts cannot replay settled instructions.
+    pub fn settle_with_persist<E>(
+        &mut self,
+        instruction: &Instruction,
+        now: u64,
+        persist: impl FnOnce([u8; 32]) -> Result<(), E>,
+    ) -> Result<(), String>
+    where
+        E: std::fmt::Display,
+    {
+        self.verify(instruction, now).map_err(str::to_owned)?;
+        let nullifier = instruction.nullifier();
+        persist(nullifier).map_err(|e| format!("failed to persist nullifier: {e}"))?;
+        self.spent.insert(nullifier);
+        Ok(())
+    }
+
+    /// Export all consumed nullifiers for durable snapshotting.
+    pub fn export_spent_nullifiers(&self) -> Vec<[u8; 32]> {
+        self.spent.iter().copied().collect()
+    }
+
+    /// Restore previously persisted nullifiers after a venue restart.
+    pub fn restore_spent_nullifiers(&mut self, spent: impl IntoIterator<Item = [u8; 32]>) {
+        self.spent.extend(spent);
+    }
+
     pub fn spent(&self) -> usize {
         self.spent.len()
+    }
+}
+
+/// Durable append-only binary nullifier journal (`32 bytes` per spent nullifier,
+/// flushed with `sync_data`) guarded by an exclusive cross-process lockfile so
+/// concurrent settlements cannot double-spend the same nullifier.
+pub struct FileNullifierStore {
+    path: std::path::PathBuf,
+}
+
+struct LockFileGuard(std::path::PathBuf);
+
+impl Drop for LockFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl FileNullifierStore {
+    pub fn open(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    fn acquire_lock(&self) -> Result<LockFileGuard, String> {
+        let mut lock_path = self.path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock_path = std::path::PathBuf::from(lock_path);
+        for _ in 0..200 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Ok(LockFileGuard(lock_path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(format!("failed to acquire nullifier lock: {e}")),
+            }
+        }
+        Err("timed out acquiring nullifier journal lock".into())
+    }
+
+    fn load_unlocked(&self) -> Result<Vec<[u8; 32]>, String> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let bytes = std::fs::read(&self.path)
+            .map_err(|e| format!("failed to read nullifier journal: {e}"))?;
+        if !bytes.len().is_multiple_of(32) {
+            return Err("corrupted nullifier journal: length not divisible by 32".into());
+        }
+        Ok(bytes
+            .chunks_exact(32)
+            .map(|c| {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(c);
+                arr
+            })
+            .collect())
+    }
+
+    /// Load all previously persisted 32-byte nullifiers under the journal lock.
+    pub fn load(&self) -> Result<Vec<[u8; 32]>, String> {
+        let _guard = self.acquire_lock()?;
+        self.load_unlocked()
+    }
+
+    /// Atomically verify `nullifier` is absent, append it, and `sync_data` under
+    /// an exclusive lock so concurrent threads/processes cannot double-spend.
+    pub fn check_and_append(&self, nullifier: [u8; 32]) -> Result<(), String> {
+        use std::io::Write as _;
+        let _guard = self.acquire_lock()?;
+        let existing = self.load_unlocked()?;
+        if existing.contains(&nullifier) {
+            return Err("nullifier already spent in durable journal".into());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| format!("failed to open nullifier journal: {e}"))?;
+        file.write_all(&nullifier)
+            .and_then(|()| file.sync_data())
+            .map_err(|e| format!("failed to sync nullifier journal: {e}"))
     }
 }
 
