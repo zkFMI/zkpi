@@ -6,7 +6,7 @@
 //! and fail the first, and it is the first that decides whether two venues can
 //! settle the same instruction.
 
-use zkpi::wire::{decode, encode, fingerprint, spec, WireError, PQC_VERSION, MAGIC};
+use zkpi::wire::{decode, encode, fingerprint, spec, WireError, MAGIC, PQC_VERSION};
 use zkpi::wire_vectors;
 
 #[test]

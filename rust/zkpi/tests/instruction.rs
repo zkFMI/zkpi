@@ -2,10 +2,10 @@
 
 use curve25519_dalek::ristretto::RistrettoPoint;
 use curve25519_dalek::scalar::Scalar;
-use zkfmi_zk::pedersen::Pedersen;
-use zkpi::{deal_quorum, frost, Bounds, Issuer, Venue};
 use rand::rngs::OsRng;
 use std::collections::BTreeMap;
+use zkfmi_zk::pedersen::Pedersen;
+use zkpi::{deal_quorum, frost, Bounds, Issuer, Venue};
 
 const NODES: u16 = 7;
 const THRESHOLD: u16 = 3;

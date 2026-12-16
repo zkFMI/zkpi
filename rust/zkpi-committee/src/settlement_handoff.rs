@@ -6,8 +6,10 @@
 //! policy, inventory, or cleartext Shamir-share openings. Each encrypted
 //! opening share is recipient-bound and remains opaque to the coordinator.
 
-use crate::quote_authorization::{QuoteAuthorization, decode_quote_authorization, encode_quote_authorization};
 use crate::application_crypto::{Signature as ApplicationSignature, VerifyingKey};
+use crate::quote_authorization::{
+    decode_quote_authorization, encode_quote_authorization, QuoteAuthorization,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
@@ -31,8 +33,7 @@ use crate::order::{
     NodeAdmissionAttestation, NodeExecutionAttestation, COMMITTEE_NODES,
 };
 use crate::proof_codec::{
-    decode_dvp_proofs,  decode_threshold_range, encode_dvp_proofs,
-     encode_threshold_range,
+    decode_dvp_proofs, decode_threshold_range, encode_dvp_proofs, encode_threshold_range,
 };
 
 pub const HANDOFF_VERSION: u8 = 9;

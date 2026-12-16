@@ -33,7 +33,7 @@ use crate::order::{
     NodeExecutionAttestation,
 };
 use crate::pretrade_authority::{encode_ack, PretradeAcknowledgement};
-use crate::proof_client::ProofPartyRpc;
+use crate::proof_client::{map_parties, ProofPartyRpc};
 use crate::proof_codec::{encode_dvp_proofs, encode_threshold_range, QuoteVerificationBundle};
 use crate::quote_wire::{
     decode as decode_quote, encode as encode_quote, Envelope as QuoteEnvelope,
@@ -588,14 +588,15 @@ fn cross_quote(job_id: [u8; 32], message: QuoteMessage) -> Result<QuoteMessage, 
 
 /// Assemble and independently verify a complete-quote proof from seven
 /// resident proof parties.
-/// Prepared public relations, retained without consuming proof-round nonces.
+/// Public preparation retained until the challenge window closes. Creating
+/// it does not execute the joint proof or consume proof-round nonces.
 pub struct PreparedQuote {
     statement: zkpi_proofs::threshold_quote::QuoteNodeStatement,
     relations: zkpi_proofs::threshold_quote::QuoteRelationStatements,
     quote_context: [u8; 32],
 }
 
-pub fn prove_complete_quote<T: ProofPartyRpc>(
+pub fn prove_complete_quote<T: ProofPartyRpc + Send>(
     parties: &mut [T],
     request: &CompleteQuoteRequest,
 ) -> Result<QuoteVerificationBundle, String> {
@@ -603,7 +604,7 @@ pub fn prove_complete_quote<T: ProofPartyRpc>(
     prove_prepared_quote(parties, request, prepared)
 }
 
-pub fn prepare_complete_quote<T: ProofPartyRpc>(
+pub fn prepare_complete_quote<T: ProofPartyRpc + Send>(
     parties: &mut [T],
     request: &CompleteQuoteRequest,
 ) -> Result<PreparedQuote, String> {
@@ -614,17 +615,14 @@ pub fn prepare_complete_quote<T: ProofPartyRpc>(
     let circuit = QuoteCircuit::try_new(request.eligibility_bits - 2, request.span_bits)
         .map_err(str::to_string)?;
     let quote_context = complete_quote_context(request.job_id, request.request_context);
-    let evaluation_wires = parties
-        .iter_mut()
-        .map(|party| {
-            party
-                .call(
-                    "quote_evaluations",
-                    json!({"job_id": hex::encode(request.job_id)}),
-                )
-                .and_then(|value| public_wire(&value, "quote evaluation"))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let evaluation_wires = map_parties(parties, |party| {
+        party
+            .call(
+                "quote_evaluations",
+                json!({"job_id": hex::encode(request.job_id)}),
+            )
+            .and_then(|value| public_wire(&value, "quote evaluation"))
+    })?;
     let evaluations = evaluation_wires
         .iter()
         .map(|raw| match decode_quote(raw)? {
@@ -646,21 +644,18 @@ pub fn prepare_complete_quote<T: ProofPartyRpc>(
         SHAMIR_THRESHOLD,
     )?;
     let public = public_json(request);
-    let relation_wires = parties
-        .iter_mut()
-        .map(|party| {
-            let value = party.call(
-                "quote_bind",
-                json!({
-                    "job_id": hex::encode(request.job_id),
-                    "evaluations": wire_array(&evaluation_wires),
-                    "public": public.clone(),
-                    "quote_context": BASE64.encode(quote_context),
-                }),
-            )?;
-            public_wire(&value, "quote relation evaluation")
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let relation_wires = map_parties(parties, |party| {
+        let value = party.call(
+            "quote_bind",
+            json!({
+                "job_id": hex::encode(request.job_id),
+                "evaluations": wire_array(&evaluation_wires),
+                "public": public.clone(),
+                "quote_context": BASE64.encode(quote_context),
+            }),
+        )?;
+        public_wire(&value, "quote relation evaluation")
+    })?;
     let relation_evaluations = relation_wires
         .iter()
         .map(|raw| match decode_quote(raw)? {
@@ -677,7 +672,7 @@ pub fn prepare_complete_quote<T: ProofPartyRpc>(
         &request.public,
         &relation_evaluations,
     )?;
-    for party in parties.iter_mut() {
+    map_parties(parties, |party| {
         let value = party.call(
             "quote_relation_bind",
             json!({
@@ -688,7 +683,8 @@ pub fn prepare_complete_quote<T: ProofPartyRpc>(
         if value.get("bound").and_then(Value::as_bool) != Some(true) {
             return Err("quote proof party did not bind its relation statement".into());
         }
-    }
+        Ok(())
+    })?;
 
     Ok(PreparedQuote {
         statement,
@@ -697,8 +693,9 @@ pub fn prepare_complete_quote<T: ProofPartyRpc>(
     })
 }
 
-/// Generate the original proof after a challenge, or immediately in joint mode.
-pub fn prove_prepared_quote<T: ProofPartyRpc>(
+/// Execute the original joint proof only when requested, including a
+/// challenge to an already-proposed optimistic quote.
+pub fn prove_prepared_quote<T: ProofPartyRpc + Send>(
     parties: &mut [T],
     request: &CompleteQuoteRequest,
     prepared: PreparedQuote,
@@ -814,7 +811,7 @@ pub fn prove_prepared_quote<T: ProofPartyRpc>(
         proof,
     };
     let expected_digest = hex::encode(bundle.verify()?);
-    for party in parties.iter_mut() {
+    map_parties(parties, |party| {
         let value = party.call(
             "quote_finalize",
             json!({
@@ -828,14 +825,15 @@ pub fn prove_prepared_quote<T: ProofPartyRpc>(
         if value.get("quote_digest").and_then(Value::as_str) != Some(expected_digest.as_str()) {
             return Err("proof parties finalized different complete quote proofs".into());
         }
-    }
+        Ok(())
+    })?;
     Ok(bundle)
 }
 
 /// Select the optimistic option using canonical admission. Returns immediately
 /// after one proposal signature; retained preparation can produce the original
 /// full proof on challenge. No client-carried status grants settlement.
-pub fn propose_optimistic_quote<T: ProofPartyRpc>(
+pub fn propose_optimistic_quote<T: ProofPartyRpc + Send>(
     parties: &mut [T],
     request: &CompleteQuoteRequest,
     admission: &crate::optimistic::NodeExecutionAdmission,
@@ -865,7 +863,7 @@ pub fn propose_optimistic_quote<T: ProofPartyRpc>(
 
 /// Rebind an existing signed proposal to each node's prepared MPC inputs. This
 /// also upgrades checkpoints written before the assurance mode was persisted.
-pub fn accept_optimistic_quote<T: ProofPartyRpc>(
+pub fn accept_optimistic_quote<T: ProofPartyRpc + Send>(
     parties: &mut [T],
     job_id: [u8; 32],
     admission: &crate::optimistic::NodeExecutionAdmission,
@@ -878,14 +876,15 @@ pub fn accept_optimistic_quote<T: ProofPartyRpc>(
     }
     let expected = hex::encode(quote.verify()?);
     let raw = crate::quote_authorization::encode_quote_authorization(quote)?;
-    for party in parties.iter_mut() {
+    map_parties(parties, |party| {
         let accepted = party.call("optimistic_quote_accept", json!({
             "job_id":hex::encode(job_id), "admission":admission, "authorization":BASE64.encode(&raw),
         }))?;
         if accepted.get("quote_digest").and_then(Value::as_str) != Some(expected.as_str()) {
             return Err("proof node did not accept the same optimistic quote".into());
         }
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -1007,7 +1006,7 @@ fn collect_opening<T: ProofPartyRpc>(
 /// after subtracting this RFQ's exact delivery. The witness remains split
 /// across the same seven MPC proof parties; this coordinator receives only the
 /// public commitment and threshold range-proof messages.
-pub fn prove_standing_pool_remainder<T: ProofPartyRpc>(
+pub fn prove_standing_pool_remainder<T: ProofPartyRpc + Send>(
     parties: &mut [T],
     key: &Pedersen,
     job_id: [u8; 32],
@@ -1018,17 +1017,14 @@ pub fn prove_standing_pool_remainder<T: ProofPartyRpc>(
     ),
     String,
 > {
-    let evaluation_wires = parties
-        .iter_mut()
-        .map(|party| {
-            party
-                .call(
-                    "pool_remainder_evaluations",
-                    json!({"job_id": hex::encode(job_id)}),
-                )
-                .and_then(|value| public_wire(&value, "standing-pool remainder evaluation"))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let evaluation_wires = map_parties(parties, |party| {
+        party
+            .call(
+                "pool_remainder_evaluations",
+                json!({"job_id": hex::encode(job_id)}),
+            )
+            .and_then(|value| public_wire(&value, "standing-pool remainder evaluation"))
+    })?;
     let evaluations = evaluation_wires
         .iter()
         .map(|raw| match decode_limit(raw)? {
@@ -1040,25 +1036,22 @@ pub fn prove_standing_pool_remainder<T: ProofPartyRpc>(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let statement = limit_statement(&evaluations, SHAMIR_THRESHOLD)?;
-    let relation_evaluations = parties
-        .iter_mut()
-        .map(|party| {
-            let value = party.call(
-                "pool_remainder_bind",
-                json!({
-                    "job_id": hex::encode(job_id),
-                    "evaluations": wire_array(&evaluation_wires),
-                }),
-            )?;
-            match decode_limit(&public_wire(&value, "standing-pool remainder relation")?)? {
-                LimitEnvelope {
-                    job_id: wire_job,
-                    message: LimitMessage::RelationEvaluations(value),
-                } if wire_job == job_id => Ok(value),
-                _ => Err("standing-pool proof party returned another relation type".into()),
-            }
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let relation_evaluations = map_parties(parties, |party| {
+        let value = party.call(
+            "pool_remainder_bind",
+            json!({
+                "job_id": hex::encode(job_id),
+                "evaluations": wire_array(&evaluation_wires),
+            }),
+        )?;
+        match decode_limit(&public_wire(&value, "standing-pool remainder relation")?)? {
+            LimitEnvelope {
+                job_id: wire_job,
+                message: LimitMessage::RelationEvaluations(value),
+            } if wire_job == job_id => Ok(value),
+            _ => Err("standing-pool proof party returned another relation type".into()),
+        }
+    })?;
     let relations = limit_relations(&statement, &relation_evaluations)?;
 
     let mut seals = Vec::with_capacity(SIGNING_QUORUM.len());
@@ -1151,7 +1144,7 @@ pub fn prove_standing_pool_remainder<T: ProofPartyRpc>(
 /// Assemble every confidential settlement proof and its 3-of-7 zkPI
 /// authorization from the same node-local MPC persistence used by the quote
 /// proof.  The coordinator sees only public commitments and proof messages.
-pub fn prove_product_settlement<T: ProofPartyRpc>(
+pub fn prove_product_settlement<T: ProofPartyRpc + Send>(
     parties: &mut [T],
     frost_public: &frost::keys::PublicKeyPackage,
     request: ProductSettlementRequest,
@@ -1167,15 +1160,12 @@ pub fn prove_product_settlement<T: ProofPartyRpc>(
         max_horizon: 3_600,
     };
 
-    let maker_handle_evaluations = parties
-        .iter_mut()
-        .map(|party| {
-            party.call(
-                "maker_handle_evaluation",
-                json!({"job_id": hex::encode(request.job_id)}),
-            )
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let maker_handle_evaluations = map_parties(parties, |party| {
+        party.call(
+            "maker_handle_evaluation",
+            json!({"job_id": hex::encode(request.job_id)}),
+        )
+    })?;
     let mut maker_handle_points = BTreeMap::new();
     for evaluation in &maker_handle_evaluations {
         let party = evaluation
@@ -1210,17 +1200,14 @@ pub fn prove_product_settlement<T: ProofPartyRpc>(
         return Err("winning Maker and Taker handles must be distinct non-identity points".into());
     }
 
-    let zkpi_evaluation_wires = parties
-        .iter_mut()
-        .map(|party| {
-            party
-                .call(
-                    "zkpi_evaluations",
-                    json!({"job_id": hex::encode(request.job_id)}),
-                )
-                .and_then(|value| public_wire(&value, "zkPI evaluation"))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let zkpi_evaluation_wires = map_parties(parties, |party| {
+        party
+            .call(
+                "zkpi_evaluations",
+                json!({"job_id": hex::encode(request.job_id)}),
+            )
+            .and_then(|value| public_wire(&value, "zkPI evaluation"))
+    })?;
     let zkpi_evaluations = zkpi_evaluation_wires
         .iter()
         .map(
@@ -1234,28 +1221,25 @@ pub fn prove_product_settlement<T: ProofPartyRpc>(
         )
         .collect::<Result<Vec<_>, String>>()?;
     let zkpi_statements = zkpi_statements(&zkpi_evaluations, SHAMIR_THRESHOLD)?;
-    let zkpi_relations = parties
-        .iter_mut()
-        .map(|party| {
-            let value = party.call(
-                "zkpi_bind",
-                json!({
-                    "job_id": hex::encode(request.job_id),
-                    "evaluations": wire_array(&zkpi_evaluation_wires),
-                    "maker_handle_evaluations": maker_handle_evaluations.clone(),
-                }),
-            )?;
-            match decode_zkpi(&public_wire(&value, "zkPI relation")?)
-                .map_err(|error| error.to_string())?
-            {
-                ZkpiEnvelope {
-                    job_id,
-                    message: ZkpiMessage::RelationEvaluations(value),
-                } if job_id == request.job_id => Ok(value),
-                _ => Err("zkPI proof party returned another relation type".into()),
-            }
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let zkpi_relations = map_parties(parties, |party| {
+        let value = party.call(
+            "zkpi_bind",
+            json!({
+                "job_id": hex::encode(request.job_id),
+                "evaluations": wire_array(&zkpi_evaluation_wires),
+                "maker_handle_evaluations": maker_handle_evaluations.clone(),
+            }),
+        )?;
+        match decode_zkpi(&public_wire(&value, "zkPI relation")?)
+            .map_err(|error| error.to_string())?
+        {
+            ZkpiEnvelope {
+                job_id,
+                message: ZkpiMessage::RelationEvaluations(value),
+            } if job_id == request.job_id => Ok(value),
+            _ => Err("zkPI proof party returned another relation type".into()),
+        }
+    })?;
     let zkpi_relation_statements = zkpi_relation_statements(&zkpi_statements, &zkpi_relations)?;
     let mut zkpi_seals = Vec::new();
     let mut zkpi_round1 = Vec::new();
@@ -1379,17 +1363,14 @@ pub fn prove_product_settlement<T: ProofPartyRpc>(
         .verify(&instruction, request.now)
         .map_err(str::to_string)?;
 
-    let limit_evaluation_wires = parties
-        .iter_mut()
-        .map(|party| {
-            party
-                .call(
-                    "limit_evaluations",
-                    json!({"job_id": hex::encode(request.job_id)}),
-                )
-                .and_then(|value| public_wire(&value, "hidden-limit evaluation"))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let limit_evaluation_wires = map_parties(parties, |party| {
+        party
+            .call(
+                "limit_evaluations",
+                json!({"job_id": hex::encode(request.job_id)}),
+            )
+            .and_then(|value| public_wire(&value, "hidden-limit evaluation"))
+    })?;
     let limit_evaluations = limit_evaluation_wires
         .iter()
         .map(|raw| match decode_limit(raw)? {
@@ -1412,25 +1393,22 @@ pub fn prove_product_settlement<T: ProofPartyRpc>(
     if limit_statement.commitment.compress() != expected_difference.compress() {
         return Err("MPC hidden-limit witness does not match quote and signed limit".into());
     }
-    let limit_relation_evaluations = parties
-        .iter_mut()
-        .map(|party| {
-            let value = party.call(
-                "limit_bind",
-                json!({
-                    "job_id": hex::encode(request.job_id),
-                    "evaluations": wire_array(&limit_evaluation_wires),
-                }),
-            )?;
-            match decode_limit(&public_wire(&value, "hidden-limit relation")?)? {
-                LimitEnvelope {
-                    job_id,
-                    message: LimitMessage::RelationEvaluations(value),
-                } if job_id == request.job_id => Ok(value),
-                _ => Err("hidden-limit proof party returned another relation type".into()),
-            }
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let limit_relation_evaluations = map_parties(parties, |party| {
+        let value = party.call(
+            "limit_bind",
+            json!({
+                "job_id": hex::encode(request.job_id),
+                "evaluations": wire_array(&limit_evaluation_wires),
+            }),
+        )?;
+        match decode_limit(&public_wire(&value, "hidden-limit relation")?)? {
+            LimitEnvelope {
+                job_id,
+                message: LimitMessage::RelationEvaluations(value),
+            } if job_id == request.job_id => Ok(value),
+            _ => Err("hidden-limit proof party returned another relation type".into()),
+        }
+    })?;
     let limit_relations = limit_relations(&limit_statement, &limit_relation_evaluations)?;
     let bound_limit_context = price_limit_context(
         request.limit_direction,
@@ -1528,17 +1506,14 @@ pub fn prove_product_settlement<T: ProofPartyRpc>(
         price_limit_proof.clone(),
     )?;
 
-    let dvp_evaluation_wires = parties
-        .iter_mut()
-        .map(|party| {
-            party
-                .call(
-                    "dvp_evaluations",
-                    json!({"job_id": hex::encode(request.job_id)}),
-                )
-                .and_then(|value| public_wire(&value, "DvP evaluation"))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let dvp_evaluation_wires = map_parties(parties, |party| {
+        party
+            .call(
+                "dvp_evaluations",
+                json!({"job_id": hex::encode(request.job_id)}),
+            )
+            .and_then(|value| public_wire(&value, "DvP evaluation"))
+    })?;
     let dvp_evaluations = dvp_evaluation_wires
         .iter()
         .map(
@@ -1586,27 +1561,24 @@ pub fn prove_product_settlement<T: ProofPartyRpc>(
         &dvp_evaluations,
         SHAMIR_THRESHOLD,
     )?;
-    let dvp_relations = parties
-        .iter_mut()
-        .map(|party| {
-            let value = party.call(
-                "dvp_bind",
-                json!({
-                    "job_id": hex::encode(request.job_id),
-                    "evaluations": wire_array(&dvp_evaluation_wires),
-                }),
-            )?;
-            match decode_dvp(&public_wire(&value, "DvP relation")?)
-                .map_err(|error| error.to_string())?
-            {
-                DvpEnvelope {
-                    job_id,
-                    message: DvpMessage::RelationEvaluations(value),
-                } if job_id == request.job_id => Ok(value),
-                _ => Err("DvP proof party returned another relation type".into()),
-            }
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let dvp_relations = map_parties(parties, |party| {
+        let value = party.call(
+            "dvp_bind",
+            json!({
+                "job_id": hex::encode(request.job_id),
+                "evaluations": wire_array(&dvp_evaluation_wires),
+            }),
+        )?;
+        match decode_dvp(&public_wire(&value, "DvP relation")?)
+            .map_err(|error| error.to_string())?
+        {
+            DvpEnvelope {
+                job_id,
+                message: DvpMessage::RelationEvaluations(value),
+            } if job_id == request.job_id => Ok(value),
+            _ => Err("DvP proof party returned another relation type".into()),
+        }
+    })?;
     let dvp_relation_statements = dvp_relation_statements(&dvp_statements, &dvp_relations)?;
     let mut dvp_seals = Vec::new();
     let mut dvp_round1 = Vec::new();

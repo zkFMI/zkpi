@@ -2,11 +2,6 @@ use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
 use curve25519_dalek::ristretto::RistrettoPoint;
 use curve25519_dalek::scalar::Scalar;
 use merlin::Transcript;
-use zkpi_harness::{parse_value, timing_summary, write_pretty_json, HarnessResult};
-use zkfmi_zk::bitrange::{prove_bounded, verify_bounded, BoundedProof};
-use zkfmi_zk::oneofmany;
-use zkfmi_zk::or_dleq::{self, Statement};
-use zkfmi_zk::Pedersen;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rand_core::OsRng;
@@ -16,6 +11,11 @@ use std::ffi::OsString;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Instant;
+use zkfmi_zk::bitrange::{prove_bounded, verify_bounded, BoundedProof};
+use zkfmi_zk::oneofmany;
+use zkfmi_zk::or_dleq::{self, Statement};
+use zkfmi_zk::Pedersen;
+use zkpi_harness::{parse_value, timing_summary, write_pretty_json, HarnessResult};
 
 const GK_TRANSCRIPT: &[u8] = b"qomm:gk:compare";
 

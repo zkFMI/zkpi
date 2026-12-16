@@ -1043,7 +1043,10 @@ nullifier for");
                     .map_err(|_| "invalid venue price bit width")?;
                 let amount_stmt = RangeStatement {
                     policy: policy.clone(),
-                    target: CommittedValue::new(*amount_context, HashCommitment(*amount_commitment)),
+                    target: CommittedValue::new(
+                        *amount_context,
+                        HashCommitment(*amount_commitment),
+                    ),
                     bit_width: amount_bits,
                 };
                 verify_pqc_range(DEFAULT_PQC_PROOF_LEVEL, &amount_stmt, amount_proof)
@@ -1111,11 +1114,24 @@ nullifier for");
     }
 }
 
+#[derive(Default)]
+struct NullifierJournalIndex {
+    #[cfg(unix)]
+    file_id: Option<(u64, u64)>,
+    synced_offset: u64,
+    seen: std::collections::HashSet<[u8; 32]>,
+}
+
 /// Durable append-only binary nullifier journal (`32 bytes` per spent nullifier,
 /// flushed with `sync_data`) guarded by an exclusive cross-process lockfile so
 /// concurrent settlements cannot double-spend the same nullifier.
+///
+/// Maintains an in-process `(dev, ino, synced_offset, HashSet)` index synced
+/// incrementally under `LOCK_EX`, avoiding `O(N)` full-journal re-reads on
+/// every append while remaining safe across concurrent processes and file swaps.
 pub struct FileNullifierStore {
     path: std::path::PathBuf,
+    index: std::sync::Mutex<NullifierJournalIndex>,
 }
 
 #[cfg(unix)]
@@ -1178,9 +1194,12 @@ fn open_locked_nullifier_file(path: &std::path::Path) -> Result<std::fs::File, S
     Ok(file)
 }
 
-fn read_nullifiers_from_locked_file(file: &mut std::fs::File) -> Result<Vec<[u8; 32]>, String> {
+fn read_nullifiers_from_offset(
+    file: &mut std::fs::File,
+    offset: u64,
+) -> Result<(Vec<[u8; 32]>, u64), String> {
     use std::io::{Read as _, Seek as _, SeekFrom};
-    file.seek(SeekFrom::Start(0))
+    file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("failed to seek nullifier journal: {e}"))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
@@ -1188,19 +1207,31 @@ fn read_nullifiers_from_locked_file(file: &mut std::fs::File) -> Result<Vec<[u8;
     if !bytes.len().is_multiple_of(32) {
         return Err("corrupted nullifier journal: length not divisible by 32".into());
     }
-    Ok(bytes
+    let records = bytes
         .chunks_exact(32)
         .map(|c| {
             let mut arr = [0u8; 32];
             arr.copy_from_slice(c);
             arr
         })
-        .collect())
+        .collect();
+    let new_offset = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| "nullifier journal offset overflow".to_string())?;
+    Ok((records, new_offset))
+}
+
+fn read_nullifiers_from_locked_file(file: &mut std::fs::File) -> Result<Vec<[u8; 32]>, String> {
+    let (records, _) = read_nullifiers_from_offset(file, 0)?;
+    Ok(records)
 }
 
 impl FileNullifierStore {
     pub fn open(path: impl Into<std::path::PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            index: std::sync::Mutex::new(NullifierJournalIndex::default()),
+        }
     }
 
     /// Load all previously persisted 32-byte nullifiers under an OS exclusive file lock.
@@ -1217,14 +1248,65 @@ impl FileNullifierStore {
     pub fn check_and_append(&self, nullifier: [u8; 32]) -> Result<(), String> {
         use std::io::{Seek as _, SeekFrom, Write as _};
         let mut file = open_locked_nullifier_file(&self.path)?;
-        let existing = read_nullifiers_from_locked_file(&mut file)?;
-        if existing.contains(&nullifier) {
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("failed to stat locked nullifier journal: {e}"))?;
+        let file_len = meta.len();
+        if !file_len.is_multiple_of(32) {
+            return Err("corrupted nullifier journal: length not divisible by 32".into());
+        }
+        #[cfg(unix)]
+        let current_file_id = {
+            use std::os::unix::fs::MetadataExt as _;
+            Some((meta.dev(), meta.ino()))
+        };
+
+        let mut idx = self
+            .index
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache_valid = {
+            #[cfg(unix)]
+            {
+                idx.file_id == current_file_id && file_len >= idx.synced_offset
+            }
+            #[cfg(not(unix))]
+            {
+                idx.synced_offset > 0 && file_len >= idx.synced_offset
+            }
+        };
+
+        if cache_valid {
+            if file_len > idx.synced_offset {
+                let (delta, new_offset) =
+                    read_nullifiers_from_offset(&mut file, idx.synced_offset)?;
+                idx.seen.extend(delta);
+                idx.synced_offset = new_offset;
+            }
+        } else {
+            let (all, new_offset) = read_nullifiers_from_offset(&mut file, 0)?;
+            idx.seen.clear();
+            idx.seen.extend(all);
+            idx.synced_offset = new_offset;
+            #[cfg(unix)]
+            {
+                idx.file_id = current_file_id;
+            }
+        }
+
+        if idx.seen.contains(&nullifier) {
             return Err("nullifier already spent in durable journal".into());
         }
         file.seek(SeekFrom::End(0))
             .and_then(|_| file.write_all(&nullifier))
             .and_then(|()| file.sync_data())
-            .map_err(|e| format!("failed to sync nullifier journal: {e}"))
+            .map_err(|e| format!("failed to sync nullifier journal: {e}"))?;
+        idx.seen.insert(nullifier);
+        idx.synced_offset = idx
+            .synced_offset
+            .checked_add(32)
+            .ok_or_else(|| "nullifier journal offset overflow".to_string())?;
+        Ok(())
     }
 }
 
@@ -1318,4 +1400,46 @@ pub fn distributed_key_generation<R: RngCore + CryptoRng>(
         group = Some(public);
     }
     Ok((packages, group.ok_or("no nodes")?))
+}
+
+#[cfg(test)]
+mod nullifier_store_tests {
+    use super::FileNullifierStore;
+
+    #[test]
+    fn incremental_index_detects_local_and_cross_handle_duplicates_and_file_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "zkpi-nullifier-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nullifiers.bin");
+
+        let store_a = FileNullifierStore::open(&path);
+        let store_b = FileNullifierStore::open(&path);
+
+        let n1 = [1u8; 32];
+        let n2 = [2u8; 32];
+        let n3 = [3u8; 32];
+
+        store_a.check_and_append(n1).unwrap();
+        // Local duplicate caught via in-memory index
+        assert!(store_a.check_and_append(n1).is_err());
+        // Separate handle appends n2 -> store_a catches n2 via incremental delta read
+        store_b.check_and_append(n2).unwrap();
+        assert!(store_a.check_and_append(n2).is_err());
+        store_a.check_and_append(n3).unwrap();
+        assert_eq!(store_b.load().unwrap(), vec![n1, n2, n3]);
+
+        // Replacing the file on disk invalidates the inode cache and reloads cleanly
+        std::fs::remove_file(&path).unwrap();
+        store_a.check_and_append(n1).unwrap();
+        assert_eq!(store_a.load().unwrap(), vec![n1]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

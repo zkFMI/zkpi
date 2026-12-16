@@ -37,13 +37,13 @@
 //! and the protocol; a delay changes when they happen, not how many there are,
 //! and the wall-clock figures that do depend on it are measured elsewhere.
 
-use zkfmi_measure::{hosts, Summary};
 use qomm_mpc::Protocol;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use zkfmi_measure::{hosts, Summary};
 
 /// What one party reported.
 #[derive(Default, Clone)]

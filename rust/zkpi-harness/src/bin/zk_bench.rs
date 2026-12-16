@@ -1,8 +1,8 @@
-use zkpi_harness::zk_bench_support::{application_rows, ladder_row, primitive_costs, BACKENDS};
-use zkpi_harness::{parse_value, rustc_version, write_pretty_json, HarnessResult};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use zkpi_harness::zk_bench_support::{application_rows, ladder_row, primitive_costs, BACKENDS};
+use zkpi_harness::{parse_value, rustc_version, write_pretty_json, HarnessResult};
 
 struct Options {
     sizes: Vec<usize>,

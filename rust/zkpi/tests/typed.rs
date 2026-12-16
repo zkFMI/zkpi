@@ -6,15 +6,13 @@ use std::collections::BTreeMap;
 
 use curve25519_dalek::ristretto::RistrettoPoint;
 use curve25519_dalek::scalar::Scalar;
+use rand::rngs::OsRng;
 use zkfmi_zk::pedersen::Pedersen;
 use zkpi::typed::{
     digest_for, AuthorizationScope, ExecutionContext, OperationKind, TradeDirection,
     TypedInstruction,
 };
-use zkpi::{
-    deal_quorum, frost, typed_wire, Bounds, Issuer, QuoteBinding, Venue, DEFAULT_DOMAIN,
-};
-use rand::rngs::OsRng;
+use zkpi::{deal_quorum, frost, typed_wire, Bounds, Issuer, QuoteBinding, Venue, DEFAULT_DOMAIN};
 
 const THRESHOLD: usize = 3;
 
@@ -199,10 +197,7 @@ fn hybrid_payment_and_typed_wire_require_both_registered_quorums() {
         Some(approve(&instruction.payment.digest_for(DEFAULT_DOMAIN)));
     instruction.pq_authorization = Some(approve(&instruction.digest_for(DEFAULT_DOMAIN).unwrap()));
     let encoded = zkpi::wire::encode(&instruction.payment);
-    assert_eq!(
-        &encoded[8..10],
-        &zkpi::wire::HYBRID_VERSION.to_be_bytes()
-    );
+    assert_eq!(&encoded[8..10], &zkpi::wire::HYBRID_VERSION.to_be_bytes());
     let decoded = zkpi::wire::decode(&encoded).unwrap();
     assert_eq!(zkpi::wire::encode(&decoded), encoded);
     assert_eq!(

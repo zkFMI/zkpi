@@ -185,10 +185,8 @@ fn pqc_on_venue_verifies_voleith_instruction_and_rejects_classical_or_unapproved
     assert!(venue.verify(&split_brain, 500).is_err());
 
     // Settle succeeds once and rejects replay, including across venue restart via durable FileNullifierStore.
-    let journal_path = std::env::temp_dir().join(format!(
-        "zkpi-pqc-nullifiers-{}.bin",
-        std::process::id()
-    ));
+    let journal_path =
+        std::env::temp_dir().join(format!("zkpi-pqc-nullifiers-{}.bin", std::process::id()));
     let _ = std::fs::remove_file(&journal_path);
     let store = zkpi::FileNullifierStore::open(&journal_path);
     venue

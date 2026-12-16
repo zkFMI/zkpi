@@ -78,7 +78,9 @@ impl FileIdentity {
         let metadata = std::fs::metadata(path).map_err(|_| {
             format!(
                 "missing hybrid engine artifact: {}",
-                path.file_name().and_then(|name| name.to_str()).unwrap_or("?")
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("?")
             )
         })?;
         #[cfg(unix)]

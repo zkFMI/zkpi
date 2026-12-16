@@ -29,6 +29,35 @@ pub trait ProofPartyRpc {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
 }
 
+/// Run one independent protocol stage concurrently, preserving committee order.
+/// All started calls are joined before returning, including on error. There are
+/// no retries and the caller cannot advance to the next stage until this barrier.
+pub(crate) fn map_parties<T, R, F>(parties: &mut [T], operation: F) -> Result<Vec<R>, String>
+where
+    T: ProofPartyRpc + Send,
+    R: Send,
+    F: Fn(&mut T) -> Result<R, String> + Sync,
+{
+    std::thread::scope(|scope| {
+        let operation = &operation;
+        let handles = parties
+            .iter_mut()
+            .map(|party| scope.spawn(move || operation(party)))
+            .collect::<Vec<_>>();
+        // Join every worker before propagating any failure. A failed RPC must
+        // not leave another party running into the next protocol stage.
+        let results = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("proof-party stage worker panicked".into()))
+            })
+            .collect::<Vec<_>>();
+        results.into_iter().collect()
+    })
+}
+
 impl ProofPartyTlsClient {
     pub fn new(
         host: impl Into<String>,
@@ -155,6 +184,61 @@ impl Drop for ProofPartyTlsClient {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    struct StageParty {
+        index: usize,
+        calls: usize,
+        stage: Arc<(Mutex<usize>, Condvar)>,
+    }
+
+    impl ProofPartyRpc for StageParty {
+        fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+            self.calls += 1;
+            let (count, changed) = &*self.stage;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (count, timeout) = changed
+                .wait_timeout_while(count, Duration::from_secs(5), |count| *count < 3)
+                .unwrap();
+            if timeout.timed_out() && *count < 3 {
+                return Err("independent calls did not overlap".into());
+            }
+            if method == "fail" && self.index == 0 {
+                return Err("party rejected stage".into());
+            }
+            Ok(Value::from(self.index))
+        }
+    }
+
+    fn stage_parties() -> Vec<StageParty> {
+        let stage = Arc::new((Mutex::new(0), Condvar::new()));
+        (0..3)
+            .map(|index| StageParty {
+                index,
+                calls: 0,
+                stage: stage.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn independent_stage_overlaps_and_preserves_party_order() {
+        let mut parties = stage_parties();
+        let values = map_parties(&mut parties, |party| party.call("ok", Value::Null)).unwrap();
+        assert_eq!(values, vec![Value::from(0), Value::from(1), Value::from(2)]);
+        assert!(parties.iter().all(|party| party.calls == 1));
+    }
+
+    #[test]
+    fn failed_stage_joins_every_started_call_without_retry() {
+        let mut parties = stage_parties();
+        let result = map_parties(&mut parties, |party| party.call("fail", Value::Null));
+        assert_eq!(result.unwrap_err(), "party rejected stage");
+        assert!(parties.iter().all(|party| party.calls == 1));
+        assert_eq!(*parties[0].stage.0.lock().unwrap(), 3);
+    }
 
     #[test]
     fn bounded_line_reader_requires_a_complete_bounded_record() {

@@ -5,11 +5,11 @@
 //! language is confounded with the scheme. Both are in Rust now.
 use curve25519_dalek::scalar::Scalar;
 use merlin::Transcript;
+use rand::rngs::OsRng;
+use std::time::Instant;
 use zkfmi_zk::bitrange;
 use zkfmi_zk::pedersen::Pedersen;
 use zkfmi_zk::range::RangeCtx;
-use rand::rngs::OsRng;
-use std::time::Instant;
 
 fn ms(t: Instant, n: u32) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0 / f64::from(n)

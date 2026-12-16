@@ -2,11 +2,11 @@
 //! range proof.
 
 use curve25519_dalek::scalar::Scalar;
+use rand::rngs::StdRng;
+use rand::SeedableRng;
 use zkfmi_zk::bitrange::{prove_bounded, prove_range, verify_bounded, verify_range};
 use zkfmi_zk::pedersen::Pedersen;
 use zkfmi_zk::range::RangeCtx;
-use rand::rngs::StdRng;
-use rand::SeedableRng;
 
 const VECTOR_VALUE: u64 = 0x12_3456_789a;
 const VECTOR_WIDTH: usize = 40;

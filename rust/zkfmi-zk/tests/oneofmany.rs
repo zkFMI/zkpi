@@ -3,9 +3,9 @@
 use curve25519_dalek::ristretto::RistrettoPoint;
 use curve25519_dalek::scalar::Scalar;
 use merlin::Transcript;
+use rand::rngs::OsRng;
 use zkfmi_zk::oneofmany::{challenge_for, prove, verify};
 use zkfmi_zk::pedersen::Pedersen;
-use rand::rngs::OsRng;
 
 fn set(
     key: &Pedersen,

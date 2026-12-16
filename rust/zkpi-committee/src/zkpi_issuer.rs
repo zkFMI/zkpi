@@ -528,6 +528,7 @@ pub fn build_pqc_partial_instruction(
 /// Verify and durably settle a post-quantum `Instruction` against a `Venue`
 /// pinned to `policy` and `pq_committee`, persisting every consumed nullifier to
 /// `nullifier_store` so venue restarts cannot replay settled payments.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_and_settle_pqc_instruction(
     key: Pedersen,
     bounds: &Bounds,

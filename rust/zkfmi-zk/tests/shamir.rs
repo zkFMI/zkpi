@@ -9,10 +9,10 @@
 //! named an innocent party when three lied would be worse than one that gave up.
 
 use curve25519_dalek::scalar::Scalar;
-use zkfmi_zk::shamir::*;
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use rand::Rng;
+use zkfmi_zk::shamir::*;
 
 const DEGREE: usize = 2; // T = 2
 const PRODUCT_DEGREE: usize = 4; // 2T, a product before degree reduction

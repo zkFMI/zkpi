@@ -1514,7 +1514,7 @@ dependencies = [
 [[package]]
 name = "zkfmi-crypto"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkfmi-crypto.git?rev=a7b96a43909fdf548fa935ea8f9cbee942b1a958#a7b96a43909fdf548fa935ea8f9cbee942b1a958"
+source = "git+https://github.com/zkFMI/zkfmi-crypto.git?rev=11f8d33a9ec932631616cf29eba56fd37536c1ad#11f8d33a9ec932631616cf29eba56fd37536c1ad"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1543,7 +1543,7 @@ version = "0.1.0"
 [[package]]
 name = "zkfmi-voleith"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/zkfmi-crypto.git?rev=a7b96a43909fdf548fa935ea8f9cbee942b1a958#a7b96a43909fdf548fa935ea8f9cbee942b1a958"
+source = "git+https://github.com/zkFMI/zkfmi-crypto.git?rev=11f8d33a9ec932631616cf29eba56fd37536c1ad#11f8d33a9ec932631616cf29eba56fd37536c1ad"
 dependencies = [
  "rand_core 0.6.4",
  "sha3 0.10.9",

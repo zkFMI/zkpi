@@ -369,9 +369,14 @@ impl OptimisticState {
 
     /// Original enrollment for this job, including its immutable parent and expiry.
     pub fn registered_execution(
-        &self, network: Digest32, application: Digest32, job: Digest32,
+        &self,
+        network: Digest32,
+        application: Digest32,
+        job: Digest32,
     ) -> Result<Option<&RegisteredExecution>, String> {
-        Ok(self.executions.get(&scoped_job_key(network, application, job)?))
+        Ok(self
+            .executions
+            .get(&scoped_job_key(network, application, job)?))
     }
 
     pub fn bond(&self, asset: Digest32, owner: Digest32) -> BondAccount {
@@ -822,7 +827,11 @@ fn job_key(context: &ExecutionContext) -> Result<String, String> {
     scoped_job_key(context.network, context.application, context.job)
 }
 
-fn scoped_job_key(network: Digest32, application: Digest32, job: Digest32) -> Result<String, String> {
+fn scoped_job_key(
+    network: Digest32,
+    application: Digest32,
+    job: Digest32,
+) -> Result<String, String> {
     Ok(hex::encode(digest(
         b"zkFMI:optimistic:job:v1",
         &(network, application, job),

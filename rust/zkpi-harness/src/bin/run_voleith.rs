@@ -1,8 +1,5 @@
 use curve25519_dalek::ristretto::RistrettoPoint;
 use curve25519_dalek::scalar::Scalar;
-use zkpi_harness::voleith::{self, Packing, COMMIT_BYTES, SEED_BYTES};
-use zkpi_harness::{parse_value, timing_summary, write_pretty_json, HarnessResult};
-use zkfmi_zk::pedersen::Pedersen;
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha512};
@@ -10,6 +7,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
+use zkfmi_zk::pedersen::Pedersen;
+use zkpi_harness::voleith::{self, Packing, COMMIT_BYTES, SEED_BYTES};
+use zkpi_harness::{parse_value, timing_summary, write_pretty_json, HarnessResult};
 
 const VALUE_BITS: usize = 31;
 const MASK_BITS: usize = 119;

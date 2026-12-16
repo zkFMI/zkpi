@@ -4,10 +4,10 @@
 //! proof of the residual, and an 8-bit range proof accepted 300.
 
 use curve25519_dalek::scalar::Scalar;
+use rand::rngs::OsRng;
 use zkfmi_zk::bitrange::*;
 use zkfmi_zk::pedersen::Pedersen;
 use zkfmi_zk::sigma::prove_opening;
-use rand::rngs::OsRng;
 
 #[test]
 fn bits_of_another_value_do_not_link() {

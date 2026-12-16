@@ -8,10 +8,10 @@
 use curve25519_dalek::ristretto::RistrettoPoint;
 use curve25519_dalek::scalar::Scalar;
 use merlin::Transcript;
+use rand::rngs::OsRng;
 use zkfmi_zk::pedersen::{asset_tag, Pedersen};
 use zkfmi_zk::range::RangeCtx;
 use zkfmi_zk::sigma::*;
-use rand::rngs::OsRng;
 
 fn key() -> Pedersen {
     Pedersen::new(b"qomm:defmi:v1")
