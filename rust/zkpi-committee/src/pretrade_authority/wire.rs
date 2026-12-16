@@ -1,204 +1,8 @@
-//! Private pre-trade authority exchange between asset owners, DeFMI, and the
-//! QOMM proof committee.
-//!
-//! The authority bundle is created before an RFQ is evaluated. It carries the
-//! already-signed Maker policy mandates and Taker execution mandates together
-//! with their anonymous legal-entity proofs. The optional openings exist only
-//! for the executable acceptance fixture, where this file stands in for owner
-//! wallets; production owners submit reserve proofs directly to DeFMI.
-//!
-//! DeFMI answers with a signed acknowledgement containing only commitments,
-//! reservation identifiers, and reservation receipt digests. Proof nodes pin
-//! the DeFMI receipt public key and must verify this acknowledgement before
-//! authorising the final typed zkPI. Neither file contains a quote or an MPC
-//! policy/inventory share.
-
-use crate::application_crypto::{Signature, SigningKey, VerifyingKey, SIGNATURE_BYTES};
-use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
-use curve25519_dalek::scalar::Scalar;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use zkfmi_zk::or_dleq::Proof as MembershipProof;
-use zkpi::frost;
-use zkpi_proofs::kyb::{KybPresentation, SignedCohortRegistry};
-
-use crate::mandate::{Direction, MakerPolicyMandate, TakerExecutionMandate, ZERO};
-use crate::order::{verify_admission_lane, NodeAdmissionAttestation, COMMITTEE_NODES};
-
-const AUTHORITY_VERSION: u8 = 6;
-const ACK_VERSION: u8 = 2;
-const ACK_DOMAIN: &[u8] = b"QOMM:DEFMI:PRETRADE-ACK:v2";
-const MAX_AUTHORITIES: usize = 4096;
-const MAX_FILE: u64 = 32 << 20;
-
-#[derive(Clone, Debug)]
-pub struct AcceptanceOpening {
-    pub amount: u64,
-    pub blinding: Scalar,
-}
-
-#[derive(Clone, Debug)]
-pub struct MakerPretradeAuthority {
-    pub maker_index: u16,
-    pub mandate: MakerPolicyMandate,
-    pub identity_context: Vec<u8>,
-    pub presentation: KybPresentation,
-    pub acceptance_opening: AcceptanceOpening,
-}
-
-#[derive(Clone, Debug)]
-pub struct TakerPretradeAuthority {
-    pub client_index: u16,
-    pub mandate: TakerExecutionMandate,
-    pub identity_context: Vec<u8>,
-    pub presentation: KybPresentation,
-    pub acceptance_opening: AcceptanceOpening,
-}
-
-#[derive(Clone, Debug)]
-pub struct PretradeAuthorityBundle {
-    pub created_at: u64,
-    pub venue_id: [u8; 32],
-    pub defmi_id: [u8; 32],
-    pub traded_asset_id: [u8; 32],
-    pub cash_asset_id: [u8; 32],
-    pub identity_scope: Vec<u8>,
-    pub required_cohort: String,
-    /// Public audit metadata for the external identity verification boundary.
-    /// The digest commits to provider-signed assertions; neither raw provider
-    /// subjects nor legal-entity names enter this bundle.
-    pub identity_provider: String,
-    pub identity_evidence_digest: [u8; 32],
-    pub registry: SignedCohortRegistry,
-    /// Present once the fixed-population slot is closed and before any MPC
-    /// lane is evaluated. DeFMI consumes these lanes in their certified order.
-    pub admission: Option<PretradeAdmission>,
-    /// Verifier trust anchor fixed before quote evaluation. DeFMI registers
-    /// this package and eligible-Maker registry on Avalanche under governance
-    /// quorum, so a settlement cannot bring its own FROST key or omit Makers.
-    pub settlement_verifier: PretradeSettlementVerifier,
-    pub makers: Vec<MakerPretradeAuthority>,
-    pub takers: Vec<TakerPretradeAuthority>,
-}
-
-#[derive(Clone, Debug)]
-pub struct PretradeSettlementVerifier {
-    pub epoch: u64,
-    pub quote_registry_digest: [u8; 32],
-    pub quote_eligibility_bits: u16,
-    pub quote_span_bits: u16,
-    pub amount_bits: u16,
-    pub price_bits: u16,
-    pub max_horizon: u64,
-    pub frost_public: frost::keys::PublicKeyPackage,
-    pub pq_committee: zkpi::QuorumPolicy,
-    pub valid_from: u64,
-    pub valid_until: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct PretradeAdmission {
-    pub epoch: u64,
-    pub node_keys: Vec<[u8; 32]>,
-    pub lanes: Vec<Vec<NodeAdmissionAttestation>>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-#[repr(u8)]
-pub enum ReservationParty {
-    Maker = 1,
-    Taker = 2,
-}
-
-impl TryFrom<u8> for ReservationParty {
-    type Error = String;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Maker),
-            2 => Ok(Self::Taker),
-            _ => Err("pre-trade reservation party is invalid".into()),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PretradeReservationBinding {
-    pub party: ReservationParty,
-    pub owner_index: u16,
-    pub direction: Direction,
-    pub owner_handle: [u8; 32],
-    /// Authoritative confidential-cap line consumed by this reservation.
-    pub facility_id: [u8; 32],
-    pub reserve_id: [u8; 32],
-    pub mandate_digest: [u8; 32],
-    /// Zero for a Taker; a Maker must name the registered policy digest.
-    pub policy_digest: [u8; 32],
-    pub amount_commitment: [u8; 32],
-    pub reserve_receipt_digest: [u8; 32],
-}
-
-#[derive(Clone, Debug)]
-pub struct PretradeAcknowledgement {
-    pub authority_digest: [u8; 32],
-    pub defmi_id: [u8; 32],
-    pub after_state_root: [u8; 32],
-    pub bindings: Vec<PretradeReservationBinding>,
-    pub signer_public: [u8; 32],
-    pub signature: Signature,
-}
-
-fn nonzero(value: &[u8; 32], name: &str) -> Result<(), String> {
-    if *value == ZERO {
-        Err(format!("{name} cannot be zero"))
-    } else {
-        Ok(())
-    }
-}
-
-fn parse32(value: &str, name: &str) -> Result<[u8; 32], String> {
-    hex::decode(value)
-        .map_err(|_| format!("{name} is not hexadecimal"))?
-        .try_into()
-        .map_err(|_| format!("{name} is not 32 bytes"))
-}
-
-fn parse_signature(value: &str, name: &str) -> Result<Vec<u8>, String> {
-    if value.len() != SIGNATURE_BYTES * 2 {
-        return Err(format!("{name} requires a v2 hybrid envelope"));
-    }
-    let bytes = hex::decode(value).map_err(|_| format!("{name} is not hexadecimal"))?;
-    Signature::try_from(bytes.as_slice()).map_err(|error| format!("{name}: {error}"))?;
-    Ok(bytes)
-}
-
-fn point(value: &str, name: &str) -> Result<RistrettoPoint, String> {
-    CompressedRistretto(parse32(value, name)?)
-        .decompress()
-        .ok_or_else(|| format!("{name} is not a canonical Ristretto point"))
-}
-
-fn scalar(value: &str, name: &str) -> Result<Scalar, String> {
-    Option::<Scalar>::from(Scalar::from_canonical_bytes(parse32(value, name)?))
-        .ok_or_else(|| format!("{name} is not a canonical scalar"))
-}
-
-fn direction(value: u8) -> Result<Direction, String> {
-    match value {
-        1 => Ok(Direction::TakerBuys),
-        2 => Ok(Direction::TakerSells),
-        _ => Err("pre-trade direction is invalid".into()),
-    }
-}
+use super::*;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireRegistry {
+pub(super) struct WireRegistry {
     cohort: String,
     registry_epoch: u64,
     expires_at: u64,
@@ -249,7 +53,7 @@ impl WireRegistry {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WirePresentation {
+pub(super) struct WirePresentation {
     cohort: String,
     registry_id: String,
     scope: String,
@@ -315,7 +119,7 @@ impl WirePresentation {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireMakerMandate {
+pub(super) struct WireMakerMandate {
     venue_id: String,
     defmi_id: String,
     policy_digest: String,
@@ -388,7 +192,7 @@ impl WireMakerMandate {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireTakerMandate {
+pub(super) struct WireTakerMandate {
     venue_id: String,
     defmi_id: String,
     rfq_nullifier: String,
@@ -482,14 +286,14 @@ impl WireTakerMandate {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireOpening {
+pub(super) struct WireOpening {
     amount: u64,
     blinding: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireMakerAuthority {
+pub(super) struct WireMakerAuthority {
     maker_index: u16,
     mandate: WireMakerMandate,
     identity_context: String,
@@ -499,7 +303,7 @@ struct WireMakerAuthority {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireTakerAuthority {
+pub(super) struct WireTakerAuthority {
     client_index: u16,
     mandate: WireTakerMandate,
     identity_context: String,
@@ -509,7 +313,7 @@ struct WireTakerAuthority {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireAuthorityBundle {
+pub(super) struct WireAuthorityBundle {
     version: u8,
     private_pretrade_authority: bool,
     acceptance_only_openings: bool,
@@ -532,7 +336,7 @@ struct WireAuthorityBundle {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireSettlementVerifier {
+pub(super) struct WireSettlementVerifier {
     epoch: u64,
     quote_registry_digest: String,
     quote_eligibility_bits: u16,
@@ -546,7 +350,7 @@ struct WireSettlementVerifier {
     valid_until: u64,
 }
 
-fn settlement_verifier_wire(
+pub(super) fn settlement_verifier_wire(
     value: &PretradeSettlementVerifier,
 ) -> Result<WireSettlementVerifier, String> {
     if value.epoch == 0
@@ -589,7 +393,7 @@ fn settlement_verifier_wire(
     })
 }
 
-fn settlement_verifier_from_wire(
+pub(super) fn settlement_verifier_from_wire(
     value: WireSettlementVerifier,
 ) -> Result<PretradeSettlementVerifier, String> {
     let frost_public_raw = hex::decode(value.frost_public)
@@ -617,7 +421,7 @@ fn settlement_verifier_from_wire(
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireAdmissionAttestation {
+pub(super) struct WireAdmissionAttestation {
     node: u16,
     slot: u64,
     sequence: u64,
@@ -631,13 +435,13 @@ struct WireAdmissionAttestation {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WireAdmission {
+pub(super) struct WireAdmission {
     epoch: u64,
     node_keys: Vec<String>,
     lanes: Vec<Vec<WireAdmissionAttestation>>,
 }
 
-fn admission_wire(value: &PretradeAdmission) -> Result<WireAdmission, String> {
+pub(super) fn admission_wire(value: &PretradeAdmission) -> Result<WireAdmission, String> {
     if value.epoch == 0
         || value.node_keys.len() != COMMITTEE_NODES
         || value.lanes.is_empty()
@@ -694,7 +498,7 @@ fn admission_wire(value: &PretradeAdmission) -> Result<WireAdmission, String> {
     })
 }
 
-fn admission_from_wire(value: WireAdmission) -> Result<PretradeAdmission, String> {
+pub(super) fn admission_from_wire(value: WireAdmission) -> Result<PretradeAdmission, String> {
     let result = PretradeAdmission {
         epoch: value.epoch,
         node_keys: value
@@ -736,7 +540,9 @@ fn admission_from_wire(value: WireAdmission) -> Result<PretradeAdmission, String
     Ok(result)
 }
 
-fn authority_wire(value: &PretradeAuthorityBundle) -> Result<WireAuthorityBundle, String> {
+pub(super) fn authority_wire(
+    value: &PretradeAuthorityBundle,
+) -> Result<WireAuthorityBundle, String> {
     if value.created_at == 0
         || value.identity_scope.is_empty()
         || value.required_cohort.is_empty()
@@ -803,7 +609,9 @@ fn authority_wire(value: &PretradeAuthorityBundle) -> Result<WireAuthorityBundle
     })
 }
 
-fn authority_from_wire(value: WireAuthorityBundle) -> Result<PretradeAuthorityBundle, String> {
+pub(super) fn authority_from_wire(
+    value: WireAuthorityBundle,
+) -> Result<PretradeAuthorityBundle, String> {
     if value.version != AUTHORITY_VERSION
         || !value.private_pretrade_authority
         || !value.acceptance_only_openings
@@ -884,299 +692,4 @@ fn authority_from_wire(value: WireAuthorityBundle) -> Result<PretradeAuthorityBu
     };
     authority_wire(&result)?;
     Ok(result)
-}
-
-impl PretradeAuthorityBundle {
-    pub fn digest(&self) -> Result<[u8; 32], String> {
-        Ok(Sha256::digest(
-            serde_json::to_vec(&authority_wire(self)?).map_err(|error| error.to_string())?,
-        )
-        .into())
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct WireBinding {
-    party: u8,
-    owner_index: u16,
-    direction: u8,
-    owner_handle: String,
-    facility_id: String,
-    reserve_id: String,
-    mandate_digest: String,
-    policy_digest: String,
-    amount_commitment: String,
-    reserve_receipt_digest: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct WireAck {
-    version: u8,
-    private_pretrade_ack: bool,
-    authority_digest: String,
-    defmi_id: String,
-    after_state_root: String,
-    bindings: Vec<WireBinding>,
-    signer_public: String,
-    signature: String,
-}
-
-impl PretradeAcknowledgement {
-    fn sorted_bindings(&self) -> Result<Vec<&PretradeReservationBinding>, String> {
-        if self.bindings.is_empty() || self.bindings.len() > MAX_AUTHORITIES {
-            return Err("pre-trade acknowledgement binding population is invalid".into());
-        }
-        let mut values = self.bindings.iter().collect::<Vec<_>>();
-        values.sort_by_key(|value| (value.party, value.owner_index, value.direction as u8));
-        if values.windows(2).any(|pair| {
-            (pair[0].party, pair[0].owner_index, pair[0].direction as u8)
-                == (pair[1].party, pair[1].owner_index, pair[1].direction as u8)
-        }) {
-            return Err("pre-trade acknowledgement repeats a reservation authority".into());
-        }
-        for value in &values {
-            nonzero(&value.owner_handle, "reservation owner handle")?;
-            CompressedRistretto(value.owner_handle)
-                .decompress()
-                .ok_or_else(|| "reservation owner handle is not canonical".to_string())?;
-            for (name, id) in [
-                ("facility id", &value.facility_id),
-                ("reserve id", &value.reserve_id),
-                ("mandate digest", &value.mandate_digest),
-                ("amount commitment", &value.amount_commitment),
-                ("reserve receipt", &value.reserve_receipt_digest),
-            ] {
-                nonzero(id, name)?;
-            }
-            if (value.party == ReservationParty::Maker) != (value.policy_digest != ZERO) {
-                return Err("Maker/Taker policy binding is inconsistent".into());
-            }
-        }
-        Ok(values)
-    }
-
-    pub fn unsigned(&self) -> Result<Vec<u8>, String> {
-        nonzero(&self.authority_digest, "authority digest")?;
-        nonzero(&self.defmi_id, "DeFMI id")?;
-        nonzero(&self.after_state_root, "DeFMI state root")?;
-        VerifyingKey::from_bytes(&self.signer_public)
-            .map_err(|_| "pre-trade acknowledgement key is malformed".to_string())?;
-        let bindings = self.sorted_bindings()?;
-        let mut body = ACK_DOMAIN.to_vec();
-        body.extend_from_slice(&self.authority_digest);
-        body.extend_from_slice(&self.defmi_id);
-        body.extend_from_slice(&self.after_state_root);
-        body.extend_from_slice(&(bindings.len() as u32).to_be_bytes());
-        for value in bindings {
-            body.push(value.party as u8);
-            body.extend_from_slice(&value.owner_index.to_be_bytes());
-            body.push(value.direction as u8);
-            for id in [
-                &value.owner_handle,
-                &value.facility_id,
-                &value.reserve_id,
-                &value.mandate_digest,
-                &value.policy_digest,
-                &value.amount_commitment,
-                &value.reserve_receipt_digest,
-            ] {
-                body.extend_from_slice(id);
-            }
-        }
-        body.extend_from_slice(&self.signer_public);
-        Ok(body)
-    }
-
-    pub fn sign(mut self, key: &SigningKey) -> Result<Self, String> {
-        if self.signer_public != key.verifying_key().to_bytes() {
-            return Err("pre-trade acknowledgement signing key differs".into());
-        }
-        self.signature = key.try_sign(&self.unsigned()?)?;
-        Ok(self)
-    }
-
-    pub fn verify(&self, trusted: &VerifyingKey) -> Result<(), String> {
-        if self.signer_public != trusted.to_bytes() {
-            return Err("pre-trade acknowledgement is not from the pinned DeFMI".into());
-        }
-        trusted
-            .verify(&self.unsigned()?, &self.signature)
-            .map_err(|_| "pre-trade acknowledgement signature is invalid".to_string())
-    }
-
-    pub fn digest(&self) -> Result<[u8; 32], String> {
-        Ok(Sha256::new()
-            .chain_update(self.unsigned()?)
-            .chain_update(self.signature.to_bytes())
-            .finalize()
-            .into())
-    }
-
-    pub fn binding_for(
-        &self,
-        party: ReservationParty,
-        owner_handle: &[u8; 32],
-        direction: Direction,
-    ) -> Result<&PretradeReservationBinding, String> {
-        self.bindings
-            .iter()
-            .find(|value| {
-                value.party == party
-                    && value.owner_handle == *owner_handle
-                    && value.direction == direction
-            })
-            .ok_or_else(|| "pre-trade acknowledgement lacks the selected reservation".into())
-    }
-}
-
-fn ack_wire(value: &PretradeAcknowledgement) -> Result<WireAck, String> {
-    value.unsigned()?;
-    Ok(WireAck {
-        version: ACK_VERSION,
-        private_pretrade_ack: true,
-        authority_digest: hex::encode(value.authority_digest),
-        defmi_id: hex::encode(value.defmi_id),
-        after_state_root: hex::encode(value.after_state_root),
-        bindings: value
-            .sorted_bindings()?
-            .into_iter()
-            .map(|binding| WireBinding {
-                party: binding.party as u8,
-                owner_index: binding.owner_index,
-                direction: binding.direction as u8,
-                owner_handle: hex::encode(binding.owner_handle),
-                facility_id: hex::encode(binding.facility_id),
-                reserve_id: hex::encode(binding.reserve_id),
-                mandate_digest: hex::encode(binding.mandate_digest),
-                policy_digest: hex::encode(binding.policy_digest),
-                amount_commitment: hex::encode(binding.amount_commitment),
-                reserve_receipt_digest: hex::encode(binding.reserve_receipt_digest),
-            })
-            .collect(),
-        signer_public: hex::encode(value.signer_public),
-        signature: hex::encode(value.signature.to_bytes()),
-    })
-}
-
-fn ack_from_wire(value: WireAck) -> Result<PretradeAcknowledgement, String> {
-    if value.version != ACK_VERSION
-        || !value.private_pretrade_ack
-        || value.bindings.is_empty()
-        || value.bindings.len() > MAX_AUTHORITIES
-    {
-        return Err("pre-trade acknowledgement header is invalid".into());
-    }
-    let acknowledgement = PretradeAcknowledgement {
-        authority_digest: parse32(&value.authority_digest, "acknowledged authority")?,
-        defmi_id: parse32(&value.defmi_id, "acknowledged DeFMI")?,
-        after_state_root: parse32(&value.after_state_root, "acknowledged state root")?,
-        bindings: value
-            .bindings
-            .into_iter()
-            .map(|wire| {
-                Ok(PretradeReservationBinding {
-                    party: ReservationParty::try_from(wire.party)?,
-                    owner_index: wire.owner_index,
-                    direction: direction(wire.direction)?,
-                    owner_handle: parse32(&wire.owner_handle, "reservation owner")?,
-                    facility_id: parse32(&wire.facility_id, "reservation facility")?,
-                    reserve_id: parse32(&wire.reserve_id, "reservation id")?,
-                    mandate_digest: parse32(&wire.mandate_digest, "reservation mandate")?,
-                    policy_digest: parse32(&wire.policy_digest, "reservation policy")?,
-                    amount_commitment: parse32(&wire.amount_commitment, "reservation amount")?,
-                    reserve_receipt_digest: parse32(
-                        &wire.reserve_receipt_digest,
-                        "reservation receipt",
-                    )?,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?,
-        signer_public: parse32(&value.signer_public, "acknowledgement signer")?,
-        signature: Signature::from_bytes(&parse_signature(
-            &value.signature,
-            "acknowledgement signature",
-        )?),
-    };
-    acknowledgement.unsigned()?;
-    Ok(acknowledgement)
-}
-
-fn private_file(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata = path.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file()
-        || metadata.permissions().mode() & 0o077 != 0
-        || metadata.len() > MAX_FILE
-    {
-        return Err("pre-trade exchange must be a bounded private regular file".into());
-    }
-    fs::read(path).map_err(|error| error.to_string())
-}
-
-fn write_private(path: &Path, bytes: &[u8], prefix: &str) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temporary: PathBuf = parent.join(format!(".{prefix}-{}.tmp", rand::random::<u64>()));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| error.to_string())?;
-        fs::rename(&temporary, path).map_err(|error| error.to_string())?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|error| error.to_string())?;
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-pub fn write_authority_private(
-    path: impl AsRef<Path>,
-    value: &PretradeAuthorityBundle,
-) -> Result<(), String> {
-    let bytes =
-        serde_json::to_vec_pretty(&authority_wire(value)?).map_err(|error| error.to_string())?;
-    write_private(path.as_ref(), &bytes, "qomm-pretrade-authority")
-}
-
-pub fn read_authority_private(path: impl AsRef<Path>) -> Result<PretradeAuthorityBundle, String> {
-    let value: WireAuthorityBundle = serde_json::from_slice(&private_file(path.as_ref())?)
-        .map_err(|error| format!("pre-trade authority JSON is invalid: {error}"))?;
-    authority_from_wire(value)
-}
-
-pub fn encode_ack(value: &PretradeAcknowledgement) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(&ack_wire(value)?).map_err(|error| error.to_string())
-}
-
-pub fn decode_ack(bytes: &[u8]) -> Result<PretradeAcknowledgement, String> {
-    let value: WireAck = serde_json::from_slice(bytes)
-        .map_err(|error| format!("pre-trade acknowledgement JSON is invalid: {error}"))?;
-    ack_from_wire(value)
-}
-
-pub fn write_ack_private(
-    path: impl AsRef<Path>,
-    value: &PretradeAcknowledgement,
-) -> Result<(), String> {
-    write_private(
-        path.as_ref(),
-        &serde_json::to_vec_pretty(&ack_wire(value)?).map_err(|error| error.to_string())?,
-        "qomm-pretrade-ack",
-    )
-}
-
-pub fn read_ack_private(path: impl AsRef<Path>) -> Result<PretradeAcknowledgement, String> {
-    decode_ack(&private_file(path.as_ref())?)
 }

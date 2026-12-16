@@ -28,3 +28,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
         run: cargo test --workspace --release --locked
+      - name: Verify standalone qomm-batch-audit workspace
+        working-directory: rust/qomm-batch-audit
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --release --locked
