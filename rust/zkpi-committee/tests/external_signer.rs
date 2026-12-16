@@ -91,7 +91,14 @@ fn hybrid_command_signer_verifies_both_components_and_rejects_tampering() {
 
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Valid helper executable returning valid Ed25519 + ML-DSA-65 signature
+    // 1. Valid helper executable that reads stdin JSON, verifies the v3 request
+    //    (version, key_id, purpose, base64 message) matches expected wire format,
+    //    and returns the valid Ed25519 + ML-DSA-65 signature response.
+    let expected_req_json =
+        serde_json::to_string(&HybridExternalSignRequest::new(key_id, purpose, message).unwrap())
+            .unwrap();
+    let expected_req_file = dir.path().join("expected_req.json");
+    fs::write(&expected_req_file, &expected_req_json).unwrap();
     let valid_resp_json = serde_json::to_string(
         &HybridExternalSignResponse::new(key_id, purpose, &valid_sig).unwrap(),
     )
@@ -102,7 +109,8 @@ fn hybrid_command_signer_verifies_both_components_and_rejects_tampering() {
     fs::write(
         &valid_helper,
         format!(
-            "#!/bin/sh\n/bin/cat >/dev/null\n/bin/cat '{}'\n",
+            "#!/bin/sh\nreq=\"$(/bin/cat)\"\nexp=\"$(/bin/cat '{}')\"\n[ \"$req\" = \"$exp\" ] || exit 42\n/bin/cat '{}'\n",
+            expected_req_file.display(),
             valid_resp_file.display()
         ),
     )
@@ -120,6 +128,10 @@ fn hybrid_command_signer_verifies_both_components_and_rejects_tampering() {
     HybridVerifier
         .verify_hybrid(purpose, signer.hybrid_public_key(), message, &returned)
         .unwrap();
+    // Sending a different message causes the helper to reject the mismatched v3 request!
+    assert!(signer
+        .sign_hybrid_message(b"DEFMI:HYBRID-EXTERNAL-SIGNER:OTHER-MESSAGE")
+        .is_err());
 
     // 2. Tampering PQ component alone must be rejected fail-closed (no classical downgrade)
     let mut tampered_pq = valid_sig.clone();
